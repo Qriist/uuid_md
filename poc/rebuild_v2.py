@@ -8,10 +8,9 @@ Target:  poc/AGENTS_rebuilt_v2.md (fresh minted markers; the original file is
          left untouched as evidence).
 
 Verification: element-sequence parity (normalized, markers stripped), marker
-uniqueness/count, depth distribution, max line length, and a tool-edit
-survival check on the SHAPED file (temp copy; the shaping pass is not yet
-integrated into MarkoDoc._save, so the tool's own post-edit write is compact
--- expected until Phase 1).
+uniqueness/count, depth distribution, max line length, emission fixed-point
+(re-emitting the shaped file must not change it -- MarkoDoc._emit since the
+Phase-1 integration), and a tool-edit survival check on the SHAPED file.
 
 Usage: python poc\rebuild_v2.py [source.md] [target.md]
 """
@@ -20,12 +19,10 @@ import io, os, re, shutil, sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
-sys.path.insert(0, os.path.join(_HERE, "..", "probes"))
 
 import marko
 from marko.block import BlockElement
 from uuid_md.marko_doc import MarkoDoc, MARK_RE
-from _shape_probe_lib import add_blank_lines, wrap_long
 
 ORIG = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(_HERE, "AGENTS_rebuilt.md")
 TARGET = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(_HERE, "AGENTS_rebuilt_v2.md")
@@ -106,12 +103,8 @@ def rebuild():
     print(f"  target: {TARGET}")
     print(f"  appended: {counters}")
     print(f"  unhandled block types: {unhandled if unhandled else 'none'}")
-
-    # --- the NEW part: shape the tool's output (blank lines + wrap @100) ---
-    raw = io.open(TARGET, encoding="utf-8", newline="").read()
-    shaped = wrap_long(add_blank_lines(raw), 100)
-    io.open(TARGET, "w", encoding="utf-8", newline="").write(shaped)
-    print("  shaping pass applied (blank lines + wrap @100)")
+    # NOTE: no manual shaping here -- since the Phase-1 integration (2026-12-22)
+    # MarkoDoc._emit shapes every save, so the target is shaped by the tool.
     return counters, unhandled
 
 
@@ -218,8 +211,24 @@ def edit_survival():
     os.remove(TMP)
 
 
+def fixed_point():
+    print("\n=== emission fixed-point ===")
+    text = io.open(TARGET, encoding="utf-8", newline="").read()
+    doc = MarkoDoc(TARGET)
+    again = doc._emit(marko.parse(text))
+    print(f"  re-emit == file: {again == text}")
+    if again != text:
+        a, b = text.split("\n"), again.split("\n")
+        for i in range(min(len(a), len(b))):
+            if a[i] != b[i]:
+                print(f"   diff@{i}: file={a[i][:70]!r}\n            emit={b[i][:70]!r}")
+                break
+    return again == text
+
+
 if __name__ == "__main__":
     rebuild()
     parity()
     structure_checks()
+    fixed_point()
     edit_survival()

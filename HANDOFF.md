@@ -11,7 +11,7 @@ modify / delete individual bullets without the fragile exact-text edits and over
 deletions that hand-editing invites.
 
 **Repo layout (organized 2026-12-22):** `src/uuid_md/` = the importable package (`marko_doc.py`,
-`uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`); `tests/` = the smoke tests;
+`shape.py`, `uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`); `tests/` = the smoke tests;
 `poc/` = `rebuild_poc.py` + `AGENTS_rebuilt.md`; `references/` = the navigation reference scripts;
 `probes/` = investigation scaffolding. File names within each folder are unchanged from the
 original dump; paths in this doc reflect the organized layout.
@@ -216,6 +216,7 @@ Without discovery the verbs aren't usable (you can't address a target you can't 
 | `README.md` | project starter + layout/run summary | — |
 | `HANDOFF.md` | this document | — |
 | `src/uuid_md/marko_doc.py` | **the core tool** (`MarkoDoc`: insert/append/edit/delete + addressing). Copied from Qatena scratch; import adapted for the package (relative `uuid7` import) | yes |
+| `src/uuid_md/shape.py` | emission shaping pass (blank lines + wrap + inline-break collapse); `MarkoDoc._emit` writes through it (HANDOFF §11) | yes |
 | `src/uuid_md/uuid7.py` | UUIDv7 source (stdlib-only). Copied from Qatena `qatena/uuid7.py` (read-only origin). **Swap for any UUIDv7 if preferred** | (module) |
 | `src/uuid_md/__init__.py` | package init; re-exports `MarkoDoc` + `MARK_RE` | (module) |
 | `poc/rebuild_poc.py` | rebuild driver + parity check (usage example). Source doc path is now a **CLI argument** (`python poc\rebuild_poc.py <source.md>`) — the handoff-era default path no longer exists | needs arg |
@@ -278,3 +279,17 @@ documents is intended to be Qatena (a SQLite note store with autoexport that ren
 projections of stored state). The marked-source / clean-projection idea in §6.6 is the same
 shape as that direction. Nothing in this handoff depends on Qatena except the copied `uuid7.py`;
 the MCP server can be built and run standalone.
+
+---
+
+## 11. Emission shaping (Phase-1, integrated 2026-12-22)
+
+User rulings (2026-12-22): markers stay inline — nonnegotiable, that is the addressing mechanism (marker *shape* is tunable if ever needed); the clean-projection alternative (§6.6) was rejected as conflicting with inline markers; blank-line breathing room and long-line wrapping are tuned; the glue-rule 1-token width overflow was ruled not worth fiddling with.
+
+`src/uuid_md/shape.py` carries the pass; `MarkoDoc._emit` — collapse inline breaks → render → shape — is now the single write path for all four verbs, so every save lands shaped:
+
+- **blank lines** at block boundaries (before headings; between differing block kinds; between adjacent paragraphs — adjacent paragraphs without a blank line would merge into one on re-parse); idempotent, never doubled; never between bullet lines (list continuity/nesting);
+- **hard-wrap at 100 cols**: the line's indent is preserved on every continuation (list items continue at indent+2, the content column; paragraphs reflow flush — an indent would falsely imply nesting); markers are never split; a token that would start a line as markdown syntax (bare `-`/`+`/`*`, number-period, `#`, `>`) glues to the previous line — bounded 1-token width overflow rather than structure change; headings are never wrapped (single-line in markdown);
+- **`collapse_inline_breaks`**: a wrapped source parses into `LineBreak` nodes between `RawText` fragments, which the renderer re-emits at column 0 (the ragged re-render the v2 rebuild exposed). Collapsing them before render keeps every emission a clean single-line-per-element render that `shape()` then shapes. Result: **re-emission is a fixed point** — `_emit(parse(shaped_file)) == shaped_file` — verified on the smoke tests and the 97-element v2 rebuild.
+
+Probe evidence: `probes/_shape_probe.py` + the `_wrap_*` bisect trail. The flattening/raggedness investigated there were wrapper-side bugs (indent-eating via `split(" ")` empty pieces, line-start marker tokens, heading wrap, merge cascade) — marko's list parsing was never at fault.
