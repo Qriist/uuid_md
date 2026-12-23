@@ -80,6 +80,9 @@ doc.append("root", "bullet",
     "references/ -- navigation reference scripts (heading_sections, bullets_in, tree render); "
     "the read side an MCP server would be built from.")
 doc.append("root", "bullet",
+    "mcp_server/ -- the MCP server skeleton (ping only, stdio, mcp 2.x); the proposed tool "
+    "surface + rationale: HANDOFF section 9 (awaiting sign-off).")
+doc.append("root", "bullet",
     "probes/ -- investigation scaffolding: marko behavior findings and the shaping bisect "
     "trail; evidence, not shipped code.")
 doc.append("root", "bullet",
