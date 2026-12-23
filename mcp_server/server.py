@@ -34,7 +34,7 @@ from marko.block import BlockElement
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import ToolError
 
-from uuid_md.marko_doc import MarkoDoc, MARK_RE
+from uuid_md.marko_doc import MarkoDoc, MARK_RE, _find_with_ancestors
 
 server = MCPServer("uuid_md")
 
@@ -198,6 +198,64 @@ def md_list_bullets(path: str, section: Optional[str] = None) -> str:
         uuid = _uuid_of(text[s:e]) if para else None
         preview = content[:80] + ("..." if len(content) > 80 else "")
         lines.append(f"{'  ' * depth}[{uuid or '(no marker)'}] {preview}")
+    return "\n".join(lines)
+
+
+@server.tool()
+@wrap_errors
+def md_get(path: str, uuid: str) -> str:
+    """Get one element by uuid: its type, position (level/depth), full clean
+    content (marker stripped), and its ancestor chain (headings/bullets it
+    sits under, each with uuid).
+
+    path: absolute path to the markdown file. uuid: the element's marker uuid
+    (from md_list_sections / md_list_bullets / md_search).
+    """
+    text = _load_text(path)
+    doc = marko.parse(text)
+    owner, ancestors = _find_with_ancestors(text, doc, uuid)
+    if owner is None:
+        raise KeyError(f"uuid not found: {uuid}")
+
+    t = owner.get_type()
+    if t in ("Heading", "SetextHeading"):
+        kind = f"heading (level {owner.level})"
+        content = _content_of(text, owner.source_span)
+    elif t == "ListItem":
+        # ancestors include the wrapping List(s) + Document; a top-level
+        # bullet's chain is [Document, List] -> depth = list-count - 1
+        depth = sum(1 for a in ancestors if a.get_type() == "List") - 1
+        para = next((c for c in owner.children
+                     if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+        content = _content_of(text, para.source_span) if para else ""
+        kind = f"bullet (depth {max(0, depth)})"
+    elif t == "Paragraph":
+        kind = "paragraph"
+        content = _content_of(text, owner.source_span)
+    else:
+        raise ValueError(f"unsupported element type: {t}")
+
+    lines = [f"type: {kind}", f"uuid: {uuid}", f"content: {content}"]
+    anc_lines = []
+    for a in ancestors:
+        at = a.get_type()
+        if at in ("Heading", "SetextHeading"):
+            s, e = a.source_span
+            label = f"heading L{a.level}: {_content_of(text, a.source_span)[:60]}"
+        elif at == "ListItem":
+            para = next((c for c in a.children
+                         if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+            s, e = (para.source_span if para else a.source_span)
+            label = f"bullet: {_content_of(text, (s, e))[:60]}"
+        else:
+            continue
+        auuid = _uuid_of(text[s:e])
+        anc_lines.append(f"  [{auuid or '(no marker)'}] {label}")
+    if anc_lines:
+        lines.append("ancestors:")
+        lines.extend(anc_lines)
+    else:
+        lines.append("ancestors: (none -- top level)")
     return "\n".join(lines)
 
 
