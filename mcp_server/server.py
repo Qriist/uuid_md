@@ -259,5 +259,71 @@ def md_get(path: str, uuid: str) -> str:
     return "\n".join(lines)
 
 
+@server.tool()
+@wrap_errors
+def md_search(path: str, query: str, max_results: int = 50) -> str:
+    """Search a markdown file's elements (headings, paragraphs, bullets) for a
+    substring (case-insensitive). Returns matching elements: type + uuid +
+    content preview (first ~100 chars, clean).
+
+    path: absolute path to the markdown file.
+    query: the substring to find.
+    max_results: cap on returned matches (default 50; a cap note is returned
+    when matches were truncated).
+    """
+    if not isinstance(query, str) or not query:
+        raise ValueError("query must be a non-empty string")
+    text = _load_text(path)
+    doc = marko.parse(text)
+    q = query.lower()
+
+    hits = []
+
+    def record(kind, span, uuid=None):
+        content = _content_of(text, span)
+        if q in content.lower():
+            preview = content[:100] + ("..." if len(content) > 100 else "")
+            hits.append((kind, uuid, preview))
+
+    def walk_list(list_node, depth):
+        for it in list_node.children:
+            if not (isinstance(it, BlockElement) and it.get_type() == "ListItem"):
+                continue
+            para = next((c for c in it.children
+                         if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+            uuid = None
+            if para:
+                s, e = para.source_span
+                m = _UUID_RE.search(text[s:e])
+                uuid = m.group(1) if m else None
+                record(f"bullet d{depth}", para.source_span, uuid)
+            for sub in it.children:
+                if isinstance(sub, BlockElement) and sub.get_type() == "List":
+                    walk_list(sub, depth + 1)
+
+    for ch in doc.children:
+        if not isinstance(ch, BlockElement):
+            continue
+        t = ch.get_type()
+        if t in ("Heading", "SetextHeading"):
+            s, e = ch.source_span
+            m = _UUID_RE.search(text[s:e])
+            record(f"heading L{ch.level}", ch.source_span, m.group(1) if m else None)
+        elif t == "Paragraph":
+            s, e = ch.source_span
+            m = _UUID_RE.search(text[s:e])
+            record("paragraph", ch.source_span, m.group(1) if m else None)
+        elif t == "List":
+            walk_list(ch, 0)
+
+    if not hits:
+        return f"(no matches for {query!r})"
+    truncated = len(hits) > max_results
+    out = [f"[{k}] {u or '(no marker)'} {p}" for k, u, p in hits[:max_results]]
+    if truncated:
+        out.append(f"... truncated at {max_results} of {len(hits)} matches")
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     server.run()
