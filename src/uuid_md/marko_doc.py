@@ -23,8 +23,10 @@ Fail-closed invariants (HANDOFF sections 12-13):
 - heading levels are ints in 1..6.
 
 Element types: "heading" (attr: level), "bullet", "paragraph".
-Parent: a uuid string, or "root" for the document root.
-Position: insert = first/immediate child; append = last child.
+Parent model (ruled 2026-12-23): "root", a bullet uuid (nesting), or a
+heading uuid -- section placement over the derived range (the heading plus
+sibling blocks up to the next same-or-higher-level heading). Paragraphs are
+leaves. insert = first/immediate child; append = last child.
 """
 import io
 import os
@@ -565,25 +567,50 @@ class MarkoDoc:
             node = _find_owner(text, doc, parent)
             if node is None:
                 raise KeyError(f"parent uuid not found: {parent}")
+            ptype = node.get_type()
         else:
             node = root
+            ptype = "root"
+
+        # Parent model (ruled 2026-12-23): root | bullet (nesting) | heading
+        # (section -- a derived range). Paragraphs are leaves: rejected.
+        if ptype not in ("root", "ListItem", "Heading", "SetextHeading"):
+            raise ValueError(
+                f"parent must be 'root', a bullet (ListItem), or a heading "
+                f"(section); got {ptype} -- paragraphs are leaves")
 
         if element == "heading":
             level = attrs.get("level")
             if not isinstance(level, int) or not 1 <= level <= 6:
                 raise ValueError("heading requires an int 'level' in 1..6")
             new = self._build_heading(uuid, content, level)
-            self._place(node, new, position, is_bullet=False)
+            if ptype == "root":
+                self._place(node, new, position, is_bullet=False)
+            elif ptype == "ListItem":
+                raise ValueError(
+                    "headings/paragraphs cannot nest under a bullet -- use "
+                    "'root' or a heading (section) parent")
+            else:
+                self._place_in_section(root, node, new, position)
         elif element == "paragraph":
             new = self._build_paragraph(uuid, content)
-            self._place(node, new, position, is_bullet=False)
-        elif element == "bullet":
-            lst, item = self._build_bullet_list(uuid, content)
-            if parent == "root":
-                self._place_bullet_root(root, item, lst, position)
+            if ptype == "root":
+                self._place(node, new, position, is_bullet=False)
+            elif ptype == "ListItem":
+                raise ValueError(
+                    "headings/paragraphs cannot nest under a bullet -- use "
+                    "'root' or a heading (section) parent")
             else:
-                # parent is a bullet (ListItem) -> nested list under it
+                self._place_in_section(root, node, new, position)
+        else:  # bullet
+            lst, item = self._build_bullet_list(uuid, content)
+            if ptype == "root":
+                self._place_bullet_root(root, item, lst, position)
+            elif ptype == "ListItem":
                 self._place_bullet_under_item(node, item, lst, position)
+            else:
+                self._place_in_section(root, node, None, position,
+                                       is_bullet=True, lst=lst, item=item)
 
         self._save(self._emit(doc))
         return uuid
@@ -639,6 +666,61 @@ class MarkoDoc:
                 kids.insert(0, lst)
             else:
                 kids.append(lst)
+
+    def _place_in_section(self, root, heading, new, position,
+                          is_bullet=False, lst=None, item=None):
+        """Section-aware placement (ruled 2026-12-23): a heading is a container
+        of a DERIVED RANGE -- the heading plus the sibling blocks up to (not
+        including) the next top-level heading of same-or-higher level; the same
+        range logic md_list_bullets' section filter uses.
+
+        append (position="last"): end of the section -- a bullet joins the
+        section's trailing list; anything else is inserted after the section's
+        last content block. insert (position="first"): beginning of the section
+        -- a bullet joins the section's leading list at position 0; anything
+        else goes before the section's first content block. An empty section
+        takes the new block right after the heading either way.
+
+        The heading stays a leaf in the AST -- this is placement over the
+        linear document, not a change to marko's block model.
+        """
+        kids = root.children
+        hidx = kids.index(heading)
+        level = heading.level
+        # section end: next top-level heading with level <= this heading's
+        end = len(kids)
+        for i in range(hidx + 1, len(kids)):
+            c = kids[i]
+            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= level):
+                end = i
+                break
+        # content blocks within the range (BlankLines skipped)
+        content_idx = [i for i in range(hidx + 1, end)
+                       if _is_block(kids[i]) and kids[i].get_type() != "BlankLine"]
+
+        to_place = lst if is_bullet else new
+
+        if position == "last":
+            if content_idx:
+                last_i = content_idx[-1]
+                last = kids[last_i]
+                if is_bullet and last.get_type() == "List":
+                    last.children.append(item)  # join the section's trailing list
+                    return
+                kids.insert(last_i + 1, to_place)
+            else:
+                kids.insert(hidx + 1, to_place)  # empty section: after heading
+        else:  # first
+            if content_idx:
+                first_i = content_idx[0]
+                first = kids[first_i]
+                if is_bullet and first.get_type() == "List":
+                    first.children.insert(0, item)  # join leading list at 0
+                    return
+                kids.insert(first_i, to_place)
+            else:
+                kids.insert(hidx + 1, to_place)  # empty section: after heading
 
 
 def _find_with_ancestors(text: str, doc, uuid: str):
