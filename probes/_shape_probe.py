@@ -101,9 +101,19 @@ def wrap_long(rendered, width=100):
         # protect markers from being split
         protected = body.replace("^[", "\x00")
         avail = width - len(cont)
+        # SAFETY: a line starting with a markdown syntax token ("- " list
+        # marker, number-period, "#", ">") would be parsed as a NEW block.
+        # A single token like that GLUES to the previous piece -- overflowing
+        # the width by one token rather than changing structure. (The first
+        # piece keeps the line's own syntax: a bullet's leading "-" is its
+        # marker, not a hazard.)
+        _MARKER_WORD = re.compile(r"^[-+*]$|^\d+[.)]$|^[#>]")
         pieces = []
         cur = ""
         for word in protected.split(" "):
+            if cur and _MARKER_WORD.match(word):
+                cur = cur + " " + word
+                continue
             cand = (cur + " " + word) if cur else word
             if len(cand) > avail and cur:
                 pieces.append(cur)
@@ -112,18 +122,6 @@ def wrap_long(rendered, width=100):
                 cur = cand
         if cur:
             pieces.append(cur)
-        # SAFETY: a continuation piece starting with a markdown syntax token
-        # ("- ", "+ ", "* ", "1. ", "#", ">") would be parsed as a NEW block
-        # (list item / heading / quote). Merge such pieces back into the
-        # previous line, overflowing the width rather than changing structure.
-        _MARKLIKE = re.compile(r"^([-+*]\s|\d+[.)]\s|#|>)")
-        merged = []
-        for i, p in enumerate(pieces):
-            if i > 0 and _MARKLIKE.match(p):
-                merged[-1] = merged[-1] + " " + p
-            else:
-                merged.append(p)
-        pieces = merged
         out.append(indent + pieces[0].replace("\x00", "^[") if pieces else ln)
         for p in pieces[1:]:
             out.append(cont + p.replace("\x00", "^[") + "")
