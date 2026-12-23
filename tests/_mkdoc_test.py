@@ -56,10 +56,12 @@ if lists2:
             s,e = ch.source_span; first_item_text = text2[s:e]
     print(f"  after insert, first list item starts with marker of inserted? {('^[' + ins) in first_item_text}")
     print(f"  list count still 1 (joined)? {len(lists2)}")
-# 5. round-trip: re-parse rendered output is stable
-from marko.md_renderer import MarkdownRenderer
-rendered2 = MarkdownRenderer().render(parsed2)
-print(f"  render is idempotent (re-render == file)? {rendered2 == text2}")
+# 5. round-trip: the emission pipeline is a fixed point on the shaped file
+#    (shape(render(collapse(parse(file)))) == file) -- this is exactly
+#    MarkoDoc._emit, so re-saving the file must not change it.
+fixed = doc._emit(marko.parse(text2)) == text2
+print(f"  emission fixed-point (re-emit == file)? {fixed}")
+assert fixed, "shaped file is not an emission fixed point!"
 
 os.remove(TEST)
 print("\n(cleaned up test file)")

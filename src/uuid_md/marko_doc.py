@@ -26,6 +26,7 @@ from marko.md_renderer import MarkdownRenderer
 # (uuid7.py in this package is copied from Qatena's qatena/uuid7.py, stdlib-only;
 #  swap for any UUIDv7 source if preferred — the format is the standard 8-4-4-4-12.)
 from .uuid7 import new_uuid7
+from .shape import collapse_inline_breaks, shape
 
 # marker: ^[<uuid>]  (uuid = 32 hex + 4 hyphens = 36 chars)
 _UUID36 = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -77,6 +78,14 @@ class MarkoDoc:
 
     def _render(self, doc) -> str:
         return MarkdownRenderer().render(doc)
+
+    def _emit(self, doc) -> str:
+        """The save path: collapse wrapped inline text to single lines,
+        render, then apply the emission shaping pass (blank lines + wrap).
+        Every verb writes through _emit, so the on-disk form is always the
+        shaped one and re-emission is a fixed point, not a drift."""
+        collapse_inline_breaks(doc)
+        return shape(self._render(doc))
 
     # ---- addressing: find the element node that owns a uuid marker ----
     def find_by_uuid(self, uuid: str):
@@ -135,7 +144,7 @@ class MarkoDoc:
             parent.children[parent.children.index(owner)] = new
         else:
             raise ValueError(f"cannot edit element type: {t}")
-        self._save(self._render(doc))
+        self._save(self._emit(doc))
         return content
 
     def delete(self, uuid: str):
@@ -172,7 +181,7 @@ class MarkoDoc:
                 if len(ancestors) >= 2:
                     gparent = ancestors[-2]
                     del gparent.children[gparent.children.index(parent)]
-        self._save(self._render(doc))
+        self._save(self._emit(doc))
         return content
 
     def _mutate(self, parent, element, content, position, **attrs) -> str:
@@ -207,8 +216,7 @@ class MarkoDoc:
                 # parent is a bullet (ListItem) -> nested list under it
                 self._place_bullet_under_item(node, item, lst, position)
 
-        out = self._render(doc)
-        self._save(out)
+        self._save(self._emit(doc))
         return uuid
 
     # ---- placement helpers ----
