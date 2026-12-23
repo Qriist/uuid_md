@@ -120,6 +120,171 @@ def _check_supported_blocks(doc) -> None:
     walk(doc)
 
 
+def _find_unsupported_blocks(doc):
+    """Collect every unsupported block as (type, source_span) -- used by
+    convert to name ALL offenders in one diagnostic (fail closed, no
+    silent data loss)."""
+    found = []
+
+    def walk(el):
+        for ch in _bchildren(el):
+            t = ch.get_type()
+            if t in _UNSUPPORTED_BLOCKS:
+                found.append((t, ch.source_span))
+            walk(ch)
+
+    walk(doc)
+    return found
+
+
+def _read_lf(path: str, what: str = "file") -> str:
+    """Read a file, refusing anything that is not LF-only (HANDOFF 6.1)."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"no such file: {path}")
+    text = io.open(path, encoding="utf-8", newline="").read()
+    if "\r" in text:
+        raise ValueError(
+            f"{what} is not LF-only (CR found) -- position resolution "
+            f"assumes LF (HANDOFF 6.1); convert the file to LF before use")
+    return text
+
+
+def _atomic_write(path: str, text: str) -> None:
+    """Atomic write: temp file in the same directory, fsync, then
+    os.replace. A failed or interrupted write never truncates the target
+    (HANDOFF 13). Target permissions are preserved (mkstemp is 0600)."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".marko_doc_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(path):
+            try:
+                os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def convert_markdown(source: str, target: str) -> dict:
+    """Convert an arbitrary (plain) markdown file into uuid_md format:
+    extract the supported elements (headings / bullets / paragraphs, with
+    nesting), re-emit them through append_tree with fresh markers and shaped
+    emission. The source is read-only; the target must not exist.
+
+    Fail closed (ruled 2026-12-23): refuses existing targets, already-marked
+    sources, non-LF sources, sources with unsupported block content (all
+    offenders named -- never silently dropped), and sources with no
+    supported elements. Returns a summary dict.
+    """
+    if os.path.exists(target):
+        raise ValueError(f"refusing to overwrite existing file: {target}")
+    text = _read_lf(source, "source")
+    if MARK_PLAIN_RE.search(text):
+        raise ValueError(
+            "source already contains uuid markers -- it is already in "
+            "uuid_md format; convert is for plain markdown")
+    doc = marko.parse(text)
+    unsupported = _find_unsupported_blocks(doc)
+    if unsupported:
+        kinds = sorted({t for t, _ in unsupported})
+        raise ValueError(
+            f"source contains unsupported markdown content: {kinds} "
+            f"({len(unsupported)} block(s), first at {unsupported[0][1]}) -- "
+            f"convert refuses lossy input (HANDOFF 6.2)")
+
+    # extract elements in document order: (kind, attrs, clean content)
+    els = []
+
+    def item_content(item):
+        para = next((c for c in _bchildren(item) if c.get_type() == "Paragraph"), None)
+        if para is None:
+            return ""
+        s, e = para.source_span
+        return _norm_inline(text[s:e])
+
+    def walk_list(lst, depth):
+        for it in _bchildren(lst):
+            if it.get_type() != "ListItem":
+                continue
+            els.append(("bullet", {"depth": depth}, item_content(it)))
+            for sub in _bchildren(it):
+                if sub.get_type() == "List":
+                    walk_list(sub, depth + 1)
+
+    for ch in _bchildren(doc):
+        t = ch.get_type()
+        if t in ("Heading", "SetextHeading"):
+            s, e = ch.source_span
+            els.append(("heading", {"level": ch.level},
+                        _norm_inline(re.sub(r"^#+\s*", "", text[s:e]))))
+        elif t == "Paragraph":
+            s, e = ch.source_span
+            els.append(("paragraph", {}, _norm_inline(text[s:e])))
+        elif t == "List":
+            walk_list(ch, 0)
+
+    if not els:
+        raise ValueError("source contains no supported elements "
+                         "(headings / bullets / paragraphs)")
+
+    # build the tree for append_tree: auto refs; bullet depth -> parent ref
+    nodes = []
+    recent = {}  # depth -> ref of the most recent bullet at that depth
+    counts = {"headings": 0, "paragraphs": 0, "bullets": 0}
+    for i, (kind, attrs, content) in enumerate(els):
+        ref = f"xE{i:05d}"
+        node = {"ref": ref, "element": kind, "content": content}
+        if kind == "heading":
+            node["level"] = attrs["level"]
+            node["parent"] = "root"
+            recent = {}
+            counts["headings"] += 1
+        elif kind == "paragraph":
+            node["parent"] = "root"
+            recent = {}
+            counts["paragraphs"] += 1
+        else:
+            depth = attrs["depth"]
+            node["parent"] = (recent[depth - 1]
+                              if depth > 0 and (depth - 1) in recent else "root")
+            recent[depth] = ref
+            for d in [d for d in recent if d > depth]:
+                del recent[d]
+            counts["bullets"] += 1
+        nodes.append(node)
+
+    tgt = MarkoDoc(target)
+    minted = tgt.append_tree("root", nodes)
+    return {"source": source, "target": target,
+            "elements": len(els), "minted": len(minted), **counts}
+
+
+def export_clean(path: str, target: str) -> dict:
+    """Export a uuid_md file as clean markdown: strip every ^[uuid] marker
+    (and its trailing space); layout preserved -- the source is already
+    shaped, and prettification is other tools' job (ruled 2026-12-23).
+    The marked file stays the source of truth; this is a one-way projection.
+    The target must not exist. Returns a summary dict.
+    """
+    if os.path.exists(target):
+        raise ValueError(f"refusing to overwrite existing file: {target}")
+    text = _read_lf(path)
+    _check_marker_uniqueness(text)
+    clean, n = MARK_RE.subn("", text)
+    _atomic_write(target, clean)
+    return {"source": path, "target": target, "markers_stripped": n,
+            "bytes": len(clean.encode("utf-8"))}
+
+
 class MarkoDoc:
     """A markdown document addressed and edited through marko."""
 
@@ -138,28 +303,9 @@ class MarkoDoc:
         return text
 
     def _save(self, text: str) -> None:
-        """Atomic write: temp file in the same directory, fsync, then
-        os.replace. A failed or interrupted write never truncates the target
-        (HANDOFF 13). Target permissions are preserved (mkstemp is 0600)."""
-        directory = os.path.dirname(os.path.abspath(self.path)) or "."
-        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".marko_doc_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            if os.path.exists(self.path):
-                try:
-                    os.chmod(tmp, stat.S_IMODE(os.stat(self.path).st_mode))
-                except OSError:
-                    pass
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
+        """Atomic write through the shared helper (HANDOFF 13): a failed or
+        interrupted write never truncates the target."""
+        _atomic_write(self.path, text)
 
     def _parse(self, text: str):
         return marko.parse(text)

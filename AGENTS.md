@@ -115,9 +115,9 @@ lives in HANDOFF.md.
   2026-12-23)** -- src/uuid_md/mcp_server.py (mcp 2.x, stdio; production launch: python -m
   uuid_md.mcp_server; repo-compat launcher: mcp_server/server.py): read side md_list_sections /
   md_list_bullets / md_get / md_search; mutating side md_insert / md_append / md_edit / md_delete;
-  md_append_tree (whole-tree construction in one atomic call via transient x-refs); md_ping.
-  Fail-closed everywhere; integrity batch per the external review (HANDOFF 13). Details: HANDOFF
-  sections 9 + 14.
+  md_append_tree (whole-tree construction in one atomic call via transient x-refs); md_convert /
+  md_export (format bracket: plain markdown in, clean projection out -- HANDOFF 15); md_ping.
+  Fail-closed everywhere; integrity batch per the external review (HANDOFF 13). Details: HANDOFF 9 + 14.
 - ^[01a2a0f6-b43c-768a-8f42-10eb9bb4e400] **Work items (awaiting sign-off)** -- md_get derived
   heading ancestry (section_path); general mixed-op batch verb (the tree verb covers construction;
   no mixed workload yet); e2e workflow test through the MCP client; marker-shape tuning if

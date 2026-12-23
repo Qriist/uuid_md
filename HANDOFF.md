@@ -280,6 +280,18 @@ creation) and on leaf parents (headings/paragraphs). Original proposal below.
 | `md_edit(path, uuid, content, level=None)` | bullet edit keeps children | new clean content |
 | `md_delete(path, uuid)` | bullet delete = subtree | deleted content (confirmation/undo visibility) |
 
+### Conversion tools (ruled 2026-12-23, HANDOFF section 15)
+
+| tool | signature | behavior |
+|---|---|---|
+| `md_convert(source, target)` | plain markdown IN | extract supported elements, one append_tree, fresh markers + shaped emission; source read-only |
+| `md_export(path, target)` | clean markdown OUT | strip markers (layout preserved), one-way projection |
+
+Both fail closed: no overwrites (target must not exist); convert additionally
+refuses already-marked sources, non-LF sources, and unsupported block content
+(all offenders named -- never silently dropped); export refuses non-LF and
+duplicate-marker sources.
+
 ### Design positions (proposed, flagged for ruling)
 
 1. **Markers stay internal** — every tool takes and returns clean content; uuids are the only
@@ -380,3 +392,35 @@ An external packaging report (remote; `uuid_md_packaging_implementation_report.m
 - **Deployment consequence**: after code changes, the installed copy must be refreshed (`pip install --upgrade .` locally, or `pip install --upgrade git+...` for the GitHub form) — Goose's `-m` launch uses site-packages, not the checkout. The user's Goose config swap (path → `-m uuid_md.mcp_server`) is their external step.
 - **Deferred (work items)**: PyPI publication (needs license choice + release decision — explicitly not invented); tag/commit pinning for reproducible `git+` installs once a release point exists.
 - **Scope guardrails honored**: no tool-surface/semantics changes, no core logic changes, no repo paths in package metadata.
+
+---
+
+## 15. convert/export tools (ruled 2026-12-23)
+
+User direction: two more tools bracketing the format -- converting an arbitrary
+markdown file INTO uuid_md format, and exporting FROM the format. Ruled design:
+
+1. **`md_convert(source, target)`** -- extract the supported elements
+   (headings/bullets/paragraphs, nesting preserved) from a plain markdown
+   file and re-emit through one `append_tree` call (fresh markers, shaped
+   emission, atomic). Source read-only.
+   - Unsupported content: **reject**, naming all offenders (code blocks,
+     quotes, thematic breaks, HTML, link-ref defs) -- never silently dropped;
+     a lossy opt-in mode was considered and NOT chosen.
+   - No overwrites: target must not exist.
+   - Already-marked source: reject (it is already our format; reissuing would
+     be a confusing remint).
+   - LF-only + marker-uniqueness guards apply, as everywhere.
+2. **`md_export(path, target)`** -- strip every `^[uuid]` marker (and trailing
+   space) into clean plain markdown. **Strip-only, layout preserved** -- the
+   source is already shaped; "other tools can prettify if they want." One-way
+   projection: the marked file stays the source of truth (this does not
+   collide with the inline-marker ruling -- that rejected markers-stripped as
+   the EDITING surface, not as an OUTPUT). No overwrites; refuses non-LF and
+   duplicate-marker sources.
+3. **Names**: `md_convert` / `md_export`.
+4. Implementation: core `convert_markdown` / `export_clean` in marko_doc.py
+   (+ `_atomic_write` extracted from `_save`, shared); thin MCP wrappers;
+   `tests/_convert_export_test.py` (happy paths, all refusal modes, round-trip
+   parity). Cross-reference: Qatena's autoexport direction (section 10) is the
+   same shape -- files as projections.
