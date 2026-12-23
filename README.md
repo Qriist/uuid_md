@@ -21,7 +21,13 @@ probes/             investigation scaffolding behind the marko findings (HANDOFF
 python tests\_mkdoc_test.py       # insert/append
 python tests\_mkdoc_ed_test.py    # edit/delete
 python tests\_ed_real_test.py     # edit/delete on the real rebuilt doc
+python tests\_uuid_stability_test.py  # uuid stability invariant
+python tests\_atomic_write_test.py    # atomic writes (failed-write simulation)
+python tests\_validation_test.py      # fail-closed validation (dupes/CRLF/unsupported/ranges)
+python tests\_tree_test.py             # append_tree (transient x-ref tree verb)
 python poc\rebuild_poc.py <source-markdown-path>   # one-shot rebuild PoC
+python mcp_server\_tool_test.py <tool_name> ["json-args"]   # MCP client harness
 ```
 
-Requires Python 3 and `pip install marko` (v2.2.6 verified).
+Requires Python 3 and `pip install marko` (v2.2.6 verified); the MCP server
+additionally requires `mcp` 2.x.
