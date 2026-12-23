@@ -13,7 +13,8 @@ deletions that hand-editing invites.
 **Repo layout (organized 2026-12-22):** `src/uuid_md/` = the importable package (`marko_doc.py`,
 `shape.py`, `uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`); `tests/` = the smoke tests;
 `AGENTS.md` = the project orientation document, built through the tool in the shaped format
-(builder: `poc/build_agents.py`);
+(builder: `poc/build_agents.py` -- ONE-TIME bootstrap; the file is maintained in-place through
+the verbs, ruled 2026-12-22, section 12);
 `poc/` = `rebuild_poc.py` + `AGENTS_rebuilt.md`; `references/` = the navigation reference scripts;
 `probes/` = investigation scaffolding; `mcp_server/` = the MCP server skeleton (ping only;
 surface proposal in section 9). File names within each folder are unchanged from the
@@ -328,3 +329,14 @@ User rulings (2026-12-22): markers stay inline — nonnegotiable, that is the ad
 - **`collapse_inline_breaks`**: a wrapped source parses into `LineBreak` nodes between `RawText` fragments, which the renderer re-emits at column 0 (the ragged re-render the v2 rebuild exposed). Collapsing them before render keeps every emission a clean single-line-per-element render that `shape()` then shapes. Result: **re-emission is a fixed point** — `_emit(parse(shaped_file)) == shaped_file` — verified on the smoke tests and the 97-element v2 rebuild.
 
 Probe evidence: `probes/_shape_probe.py` + the `_wrap_*` bisect trail. The flattening/raggedness investigated there were wrapper-side bugs (indent-eating via `split(" ")` empty pieces, line-start marker tokens, heading wrap, merge cascade) — marko's list parsing was never at fault.
+
+---
+
+## 12. uuid stability (ruled 2026-12-22 — project invariant)
+
+User ruling, verbatim: "yes, in place is important. Whole project is moot if the ids keep shifting."
+
+- **The invariant:** existing element uuids must never shift under in-place maintenance. The verb path (insert/append/edit/delete) provably doesn't: a single edit on AGENTS.md left all 41 markers untouched (symmetric difference zero, order preserved — the check that surfaced the issue, now superseded by the regression test).
+- **Where reminting lives:** only in the rebuild/bootstrap scripts, which are wipe-and-rebuild by design — confined to PoC scratch (`rebuild_poc.py`, `rebuild_v2.py`) and the one-time `build_agents.py` bootstrap (deprecated for maintenance; kept as provenance).
+- **Maintenance mode:** AGENTS.md (and any living doc) is maintained IN PLACE through the verbs — content changes are `md_edit`/`md_append` on existing uuids, never regeneration. The uuid-stability ruling was itself recorded that way (three in-place bullet edits, marker set verified stable).
+- **Regression guard:** `tests/_uuid_stability_test.py` — edit/append/insert/delete each leave existing uuids intact; fail-closed asserts.

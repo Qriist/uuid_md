@@ -25,8 +25,8 @@ lives in HANDOFF.md.
   re-emission is a fixed point (re-emitting a shaped file returns it byte-identical). Rules and
   rationale: HANDOFF section 11; implementation: src/uuid_md/shape.py.
 - ^[01a2a0f6-b365-7d91-92cd-e63a3b202fdc] **Verification** -- tests/ smoke tests (insert/append,
-  edit/delete, real-file edit/delete) plus poc/rebuild_v2.py (97-element rebuild: sequence parity,
-  unique markers, fixed point, edit survival). All passing as of 2026-12-22.
+  edit/delete, real-file edit/delete, uuid stability) plus poc/rebuild_v2.py (97-element rebuild:
+  sequence parity, unique markers, fixed point, edit survival). All passing as of 2026-12-22.
 - ^[01a2a0f6-b369-7d9a-9a7f-577bf79a6735] **Dependencies** -- Python 3; pip install marko (v2.2.6
   verified); local stdlib-only uuid7.py (swappable for any UUIDv7 source).
 
@@ -38,7 +38,9 @@ lives in HANDOFF.md.
   (python tests\_mkdoc_test.py and companions); each creates and cleans its own temp file.
 - ^[01a2a0f6-b37e-7e6c-8520-f1e1ef390031] poc/ -- rebuild proof-of-concepts: rebuild_poc.py (v1,
   compact emission) and rebuild_v2.py (shaped emission, the current verification vehicle); emitted
-  outputs AGENTS_rebuilt.md and AGENTS_rebuilt_v2.md; build_agents.py (this file's builder).
+  outputs AGENTS_rebuilt.md and AGENTS_rebuilt_v2.md; build_agents.py (this file's ONE-TIME
+  bootstrap builder -- re-running it would remint every uuid; AGENTS.md is maintained in-place
+  through the verbs, ruled 2026-12-22).
 - ^[01a2a0f6-b385-7bf3-8f61-8648a8d07409] references/ -- navigation reference scripts
   (heading_sections, bullets_in, tree render); the read side an MCP server would be built from.
 - ^[01a2a0f6-b38a-7848-a78a-32cd3d683e72] mcp_server/ -- the MCP server skeleton (ping only, stdio,
@@ -101,7 +103,10 @@ lives in HANDOFF.md.
 - ^[01a2a0f6-b422-76c1-b39c-a480ed0c6e36] **Ruled** -- markers inline (nonnegotiable); the
   clean-projection alternative rejected as conflicting with inline markers; the glue-rule 1-token
   width overflow not worth fiddling with; paragraphs reflow flush, list continuations at the content
-  column.
+  column; uuid stability is a project invariant (2026-12-22): existing element uuids must never
+  shift under in-place maintenance -- AGENTS.md is maintained through the verbs, rebuild scripts are
+  bootstrap/PoC-only ("whole project is moot if the ids keep shifting"). Regression:
+  tests/_uuid_stability_test.py.
 - ^[01a2a0f6-b42b-728e-9597-ce02f9b7b26d] **Known edges** -- LF-assumed position resolution;
   heading/bullet/paragraph element coverage only (no code blocks, blockquotes, tables); root/bullet
   parents only; single-line content contract; whole-file re-parse per call (O(n^2) at scale).

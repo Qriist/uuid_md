@@ -1,13 +1,17 @@
-"""Build the project's own AGENTS.md through the uuid_md system.
+r"""Build the project's own AGENTS.md through the uuid_md system.
+
+DEPRECATED FOR MAINTENANCE (ruled 2026-12-22): this is a ONE-TIME bootstrap
+builder. uuid stability is a project invariant -- re-running this script would
+wipe the file and remint every uuid ("whole project is moot if the ids keep
+shifting"). AGENTS.md is maintained IN PLACE through the MarkoDoc verbs
+(insert/append/edit/delete); do not re-run this against a living AGENTS.md.
+It is kept as provenance for how the file was first emitted.
 
 One MarkoDoc verb per element -- the file is emitted in the shaped format
 with freshly minted markers, so future sessions can address and edit its
 bullets by uuid instead of hand-editing.
 
-Wipe-and-rebuild at the start (test-file hygiene): an existing AGENTS.md is
-removed first; there is no retrofit path for this file.
-
-Usage: python poc\build_agents.py
+Usage: python poc\build_agents.py   (bootstrap only -- see DEPRECATED above)
 """
 import io, os, re, sys
 
