@@ -15,7 +15,8 @@ deletions that hand-editing invites.
 `AGENTS.md` = the project orientation document, built through the tool in the shaped format
 (builder: `poc/build_agents.py`);
 `poc/` = `rebuild_poc.py` + `AGENTS_rebuilt.md`; `references/` = the navigation reference scripts;
-`probes/` = investigation scaffolding. File names within each folder are unchanged from the
+`probes/` = investigation scaffolding; `mcp_server/` = the MCP server skeleton (ping only;
+surface proposal in section 9). File names within each folder are unchanged from the
 original dump; paths in this doc reflect the organized layout.
 
 ---
@@ -250,27 +251,56 @@ the tests self-bootstrap that path.
 
 ---
 
-## 9. Suggested MCP shape (for the side session to hone)
+## 9. MCP server surface — PROPOSED 2026-12-22 (recorded; awaiting sign-off)
 
-The `MarkoDoc` class takes a path in its constructor and re-reads per call — that fits
-stateless MCP tools well (instantiate `MarkoDoc(path)` per tool call, or refactor to
-path-per-method). Candidate tool surface:
+Status: proposal recorded, NOT ruled. Open question flagged at proposal time: position #4
+(reject vs normalize multi-line content). Skeleton server built and ping-verified
+(`mcp_server/server.py`, stdio, mcp 2.x `MCPServer`; client smoke test
+`mcp_server/_ping_test.py` passes) — ping-only on purpose, no real tools yet.
 
-**Mutating verbs** (mirror `MarkoDoc`):
-- `md_insert(path, parent, element, content, level=None)` → uuid
-- `md_append(path, parent, element, content, level=None)` → uuid
-- `md_edit(path, uuid, content, level=None)` → new content
-- `md_delete(path, uuid)` → deleted content
+### Read side (navigation — without this the verbs aren't usable)
 
-**Navigation / read** (build from `_marko_walk.py` + `_find_with_ancestors`):
-- `md_list_sections(path)` → heading tree
-- `md_list_bullets(path, section=None)` → uuid + depth + preview per bullet
-- `md_get(path, uuid)` → clean content
-- `md_search(path, query)` → matching elements + uuids (optional)
+| tool | returns | built from |
+|---|---|---|
+| `md_list_sections(path)` | heading tree: level + uuid + text | `references/_marko_walk.py` `heading_sections` |
+| `md_list_bullets(path, section=None)` | bullets in order: uuid + depth + content preview | `bullets_in` |
+| `md_get(path, uuid)` | one element: type, level/depth, clean content (marker stripped), ancestors | `_find_with_ancestors` |
+| `md_search(path, query)` | matching elements: uuid + type + preview (substring, case-insensitive to start) | new, thin |
 
-Design notes to carry over: keep markers internal (tools take/return clean content); preserve
-position-A markers and list-join; return uuids so callers can chain insert→edit; surface the
-single-line-content and LF assumptions in tool docs.
+### Mutating side (thin wrappers over the four verbs)
+
+| tool | signature | returns |
+|---|---|---|
+| `md_insert(path, parent, element, content, level=None)` | parent = uuid or `"root"` | minted uuid |
+| `md_append(path, parent, element, content, level=None)` | same | minted uuid |
+| `md_edit(path, uuid, content, level=None)` | bullet edit keeps children | new clean content |
+| `md_delete(path, uuid)` | bullet delete = subtree | deleted content (confirmation/undo visibility) |
+
+### Design positions (proposed, flagged for ruling)
+
+1. **Markers stay internal** — every tool takes and returns clean content; uuids are the only
+   addressing currency; list previews strip markers. (Per the nonnegotiable ruling.)
+2. **Stateless per-call `path`** — instantiate `MarkoDoc(path)` per call, no server-side
+   document state; matches the re-read-per-call model.
+3. **Fail closed everywhere** — uuid-not-found, unknown element type, heading without `level`,
+   leaf-as-parent: explicit errors, never a silent default. (Raise-never-default applied to
+   the tool surface.)
+4. **Single-line content: reject, don't normalize** — multi-line `content` errors with a clear
+   message rather than silently collapsing whitespace. *Judgment call — the open question.*
+5. **No batch verb in the prototype** — one call per operation matches the current model;
+   batch/append-many can follow if the PoC shows need (§6.5).
+6. **Prototype transport**: Python + mcp 2.x (`MCPServer`, stdio). Deliberately boring; the
+   surface is the experiment, not the plumbing.
+
+### Prototype cut
+
+All eight tools — the verbs are one-liners over `MarkoDoc`; the real design risk is the read
+side (whether list_sections + list_bullets + search give an agent enough to address anything
+without reading the raw file).
+
+Carried from the original sketch: keep markers internal; preserve position-A markers and
+list-join; return uuids so callers can chain insert→edit; surface the single-line-content and
+LF assumptions in tool docs.
 
 ---
 
