@@ -10,6 +10,7 @@ Launch mode (env): default = the repo compatibility launcher
 import asyncio
 import json
 import os
+import re
 import sys
 
 import mcp
@@ -25,10 +26,18 @@ async def main(tool, args):
         cmd = [sys.executable, SERVER]
     params = mcp.StdioServerParameters(command=cmd[0], args=cmd[1:])
     async with mcp.Client(params) as client:
+        if tool == "md_ping" and not args:
+            si = client.server_info
+            print(f"server_info: name={si.name!r} version={si.version!r}")
+            assert si.name == "uuid_md", "handshake name wrong"
+            assert si.version, "handshake version empty (option 2 not wired)"
         res = await client.call_tool(tool, args)
         text = "".join(getattr(c, "text", "") for c in res.content)
         is_error = getattr(res, "isError", False)
         print(text)
+        if tool == "md_ping" and not args:
+            assert "uuid_md" in text and re.search(r"\d+\.\d+\.\d+", text), \
+                f"ping lacks version (option 1 not wired): {text!r}"
         if is_error:
             print("\n[TOOL ERROR]")
             sys.exit(1)

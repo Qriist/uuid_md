@@ -31,9 +31,37 @@ from mcp.server.mcpserver.tools.base import ToolError
 from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
                                _find_owner, convert_markdown, export_clean)
 
-server = MCPServer("uuid_md")
-
 _UUID_RE = re.compile(r"\^\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]")
+
+
+def _server_version() -> str:
+    """The version string for THIS server instance (ruled 2026-12-23: exposed
+    both in md_ping and via the MCP handshake).
+
+    Feed order: (1) checkout mode -- if a pyproject.toml sits at the repo root
+    relative to this module, the code being run is the checkout, so read the
+    checkout's version there; (2) installed mode -- read the installed
+    distribution's metadata (pyproject stays the single source); (3) last
+    resort -- '0.0.0+dev' (a display string only; nothing routes on it).
+    """
+    try:
+        import tomllib
+        pyproject = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "..", "..", "pyproject.toml")
+        if os.path.exists(pyproject):
+            with open(pyproject, "rb") as f:
+                return str(tomllib.load(f)["project"]["version"])
+    except Exception:
+        pass
+    try:
+        from importlib.metadata import version, PackageNotFoundError
+        return version("uuid-md")
+    except PackageNotFoundError:
+        return "0.0.0+dev"
+
+
+SERVER_VERSION = _server_version()
+server = MCPServer("uuid_md", version=SERVER_VERSION)
 
 
 # ---------- shared helpers (fail closed) ----------
@@ -82,11 +110,11 @@ def wrap_errors(fn):
 
 @server.tool()
 def md_ping() -> str:
-    """Ping the uuid_md MCP server. Returns a pong with the version marker.
+    """Ping the uuid_md MCP server. Returns a pong with the server version.
 
     Connectivity check for the client (e.g. Goose); no markdown operations.
     """
-    return "pong (uuid_md, mcp 2.x)"
+    return f"pong (uuid_md {SERVER_VERSION}, mcp 2.x)"
 
 
 @server.tool()
