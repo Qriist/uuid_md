@@ -5,6 +5,43 @@ via embedded `^[uuid]` markers and four scoped verbs (insert / append / edit / d
 
 Full design record: [HANDOFF.md](HANDOFF.md).
 
+## Install (MCP server)
+
+Requires Python 3.11+.
+
+```powershell
+python -m pip install --upgrade "git+https://github.com/Qriist/uuid_md.git"
+```
+
+Launch the server (stdio):
+
+```powershell
+python -m uuid_md.mcp_server
+```
+
+Goose extension config (the installed module name — no repository path):
+
+```yaml
+uuid_md:
+  name: uuid_md
+  cmd: python
+  args:
+  - -m
+  - uuid_md.mcp_server
+  enabled: true
+  type: stdio
+  timeout: 300
+```
+
+`python` must resolve to the environment the package was installed into. The MCP
+tools receive document paths as tool arguments — installing the package neither
+chooses nor relocates your markdown documents.
+
+A console script `uuid-md-mcp` is also defined (usable if the environment's
+Scripts directory is on PATH); the `python -m` form avoids that dependency.
+
+## Repository development
+
 ## Layout
 
 ```

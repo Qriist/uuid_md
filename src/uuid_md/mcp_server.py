@@ -1,0 +1,455 @@
+r"""uuid_md MCP server -- the packaged server module (HANDOFF sections 9, 14).
+
+Launch (production):  python -m uuid_md.mcp_server
+Dev (repo checkout):  python mcp_server/server.py  (compatibility launcher)
+Requires: mcp 2.x (FastMCP is renamed MCPServer in v2).
+
+Design positions in force (HANDOFF section 9):
+1. markers stay internal -- tools take/return clean content, uuids only;
+2. stateless per-call path -- MarkoDoc(path) per call, no server state;
+3. fail closed -- explicit errors, never a silent default;
+4. multi-line content is REJECTED (resolved 2026-12-22 under build discretion);
+5. no general batch verb (append_tree covers construction -- HANDOFF 13);
+6. Python + mcp 2.x MCPServer, stdio.
+
+This module is part of the installed uuid_md package: it imports its sibling
+modules normally (no sys.path manipulation -- that lives only in the
+repository-local compatibility launcher, HANDOFF 14).
+"""
+import functools
+import io
+import json
+import os
+import re
+from typing import Optional
+
+import marko
+from marko.block import BlockElement
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.tools.base import ToolError
+
+from uuid_md.marko_doc import MarkoDoc, MARK_RE, _find_with_ancestors, _find_owner
+
+server = MCPServer("uuid_md")
+
+_UUID_RE = re.compile(r"\^\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]")
+
+
+# ---------- shared helpers (fail closed) ----------
+
+def _load_text(path: str) -> str:
+    """Read the file at `path`, or raise. Relative paths resolve against the
+    server process's cwd -- callers should pass absolute paths."""
+    if not isinstance(path, str) or not path:
+        raise ValueError("path must be a non-empty string")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"no such file: {path}")
+    return io.open(path, encoding="utf-8", newline="").read()
+
+
+def _content_of(text: str, span) -> str:
+    """Clean content for a block span: strip the leading marker, collapse
+    whitespace (wrapped sources put newlines in the span; callers always see
+    clean single-line text -- markers stay internal)."""
+    s, e = span
+    raw = text[s:e]
+    raw = re.sub(r"^#+\s*", "", raw)  # heading syntax, if any
+    raw = MARK_RE.sub("", raw, count=1)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _uuid_of(content_raw: str):
+    m = _UUID_RE.search(content_raw)
+    return m.group(1) if m else None
+
+
+def wrap_errors(fn):
+    """Fail closed with a client-readable message: known error classes
+    (FileNotFoundError / ValueError / KeyError) become a ToolError whose text
+    reaches the client cleanly; anything else still crashes loudly (no silent
+    fallback -- raise-never-default applied to the tool surface)."""
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        try:
+            return fn(*a, **k)
+        except (FileNotFoundError, ValueError, KeyError) as e:
+            raise ToolError(f"{type(e).__name__}: {e}") from e
+    return wrapper
+
+
+# ---------- tools ----------
+
+@server.tool()
+def md_ping() -> str:
+    """Ping the uuid_md MCP server. Returns a pong with the version marker.
+
+    Connectivity check for the client (e.g. Goose); no markdown operations.
+    """
+    return "pong (uuid_md, mcp 2.x)"
+
+
+@server.tool()
+@wrap_errors
+def md_list_sections(path: str) -> str:
+    """List the heading tree of a markdown file.
+
+    One line per heading, indented by level: [level] uuid text. The uuid is
+    the addressing handle for the element (md_get / md_edit / md_delete take
+    it; md_list_bullets accepts it as a section filter). Content is clean
+    (markers stripped).
+
+    path: absolute path to the markdown file (relative resolves against the
+    server's cwd -- prefer absolute).
+    """
+    text = _load_text(path)
+    doc = marko.parse(text)
+    lines = []
+    for ch in doc.children:
+        if not isinstance(ch, BlockElement):
+            continue
+        if ch.get_type() not in ("Heading", "SetextHeading"):
+            continue
+        s, e = ch.source_span
+        raw = text[s:e]
+        uuid = _uuid_of(raw)
+        content = _content_of(text, ch.source_span)
+        indent = "  " * max(0, ch.level - 1)
+        lines.append(f"{indent}[{ch.level}] {uuid or '(no marker)'} {content}")
+    if not lines:
+        return "(no headings found)"
+    return "\n".join(lines)
+
+
+@server.tool()
+@wrap_errors
+def md_list_bullets(path: str, section: Optional[str] = None) -> str:
+    """List the bullets (list items) of a markdown file, in document order:
+    depth-indented uuid + content preview (first ~80 chars, clean content).
+
+    section: optional heading uuid (from md_list_sections) -- restrict to that
+    heading's section (from the heading until the next same-or-higher-level
+    heading). Without it, all bullets in the file.
+
+    Use md_get for an element's full content.
+    """
+    text = _load_text(path)
+    doc = marko.parse(text)
+
+    target_level = None
+    if section is not None:
+        for ch in doc.children:
+            if isinstance(ch, BlockElement) and ch.get_type() in ("Heading", "SetextHeading"):
+                s, e = ch.source_span
+                m = _UUID_RE.search(text[s:e])
+                if m and m.group(1) == section:
+                    target_level = ch.level
+                    break
+        if target_level is None:
+            raise KeyError(f"section heading not found: {section}")
+
+    bullets = []
+
+    def collect_list(list_node, depth):
+        for it in list_node.children:
+            if not (isinstance(it, BlockElement) and it.get_type() == "ListItem"):
+                continue
+            bullets.append((depth, it))
+            for sub in it.children:
+                if isinstance(sub, BlockElement) and sub.get_type() == "List":
+                    collect_list(sub, depth + 1)
+
+    phase = "inside" if section is None else "before"
+    for ch in doc.children:
+        if not isinstance(ch, BlockElement):
+            continue
+        t = ch.get_type()
+        if t in ("Heading", "SetextHeading"):
+            if section is not None:
+                if phase == "before":
+                    s, e = ch.source_span
+                    m = _UUID_RE.search(text[s:e])
+                    if m and m.group(1) == section:
+                        phase = "inside"
+                else:  # inside -> terminate at next same-or-higher heading
+                    if ch.level <= target_level:
+                        phase = "done"
+            if phase == "done":
+                break
+            continue
+        if phase == "inside" and t == "List":
+            collect_list(ch, 0)
+        if phase == "done":
+            break
+
+    if not bullets:
+        return "(no bullets found)"
+    lines = []
+    for depth, item in bullets:
+        para = next((c for c in item.children
+                     if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+        content = _content_of(text, para.source_span) if para else ""
+        s, e = para.source_span if para else (0, 0)
+        uuid = _uuid_of(text[s:e]) if para else None
+        preview = content[:80] + ("..." if len(content) > 80 else "")
+        lines.append(f"{'  ' * depth}[{uuid or '(no marker)'}] {preview}")
+    return "\n".join(lines)
+
+
+@server.tool()
+@wrap_errors
+def md_get(path: str, uuid: str) -> str:
+    """Get one element by uuid: its type, position (level/depth), full clean
+    content (marker stripped), and its ancestor chain (headings/bullets it
+    sits under, each with uuid).
+
+    path: absolute path to the markdown file. uuid: the element's marker uuid
+    (from md_list_sections / md_list_bullets / md_search).
+    """
+    text = _load_text(path)
+    doc = marko.parse(text)
+    owner, ancestors = _find_with_ancestors(text, doc, uuid)
+    if owner is None:
+        raise KeyError(f"uuid not found: {uuid}")
+
+    t = owner.get_type()
+    if t in ("Heading", "SetextHeading"):
+        kind = f"heading (level {owner.level})"
+        content = _content_of(text, owner.source_span)
+    elif t == "ListItem":
+        # ancestors include the wrapping List(s) + Document; a top-level
+        # bullet's chain is [Document, List] -> depth = list-count - 1
+        depth = sum(1 for a in ancestors if a.get_type() == "List") - 1
+        para = next((c for c in owner.children
+                     if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+        content = _content_of(text, para.source_span) if para else ""
+        kind = f"bullet (depth {max(0, depth)})"
+    elif t == "Paragraph":
+        kind = "paragraph"
+        content = _content_of(text, owner.source_span)
+    else:
+        raise ValueError(f"unsupported element type: {t}")
+
+    lines = [f"type: {kind}", f"uuid: {uuid}", f"content: {content}"]
+    anc_lines = []
+    for a in ancestors:
+        at = a.get_type()
+        if at in ("Heading", "SetextHeading"):
+            s, e = a.source_span
+            label = f"heading L{a.level}: {_content_of(text, a.source_span)[:60]}"
+        elif at == "ListItem":
+            para = next((c for c in a.children
+                         if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+            s, e = (para.source_span if para else a.source_span)
+            label = f"bullet: {_content_of(text, (s, e))[:60]}"
+        else:
+            continue
+        auuid = _uuid_of(text[s:e])
+        anc_lines.append(f"  [{auuid or '(no marker)'}] {label}")
+    if anc_lines:
+        lines.append("ancestors:")
+        lines.extend(anc_lines)
+    else:
+        lines.append("ancestors: (none -- top level)")
+    return "\n".join(lines)
+
+
+@server.tool()
+@wrap_errors
+def md_search(path: str, query: str, max_results: int = 50) -> str:
+    """Search a markdown file's elements (headings, paragraphs, bullets) for a
+    substring (case-insensitive). Returns matching elements: type + uuid +
+    content preview (first ~100 chars, clean).
+
+    path: absolute path to the markdown file.
+    query: the substring to find.
+    max_results: cap on returned matches (default 50; a cap note is returned
+    when matches were truncated).
+    """
+    if not isinstance(query, str) or not query:
+        raise ValueError("query must be a non-empty string")
+    text = _load_text(path)
+    doc = marko.parse(text)
+    q = query.lower()
+
+    hits = []
+
+    def record(kind, span, uuid=None):
+        content = _content_of(text, span)
+        if q in content.lower():
+            preview = content[:100] + ("..." if len(content) > 100 else "")
+            hits.append((kind, uuid, preview))
+
+    def walk_list(list_node, depth):
+        for it in list_node.children:
+            if not (isinstance(it, BlockElement) and it.get_type() == "ListItem"):
+                continue
+            para = next((c for c in it.children
+                         if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+            uuid = None
+            if para:
+                s, e = para.source_span
+                m = _UUID_RE.search(text[s:e])
+                uuid = m.group(1) if m else None
+                record(f"bullet d{depth}", para.source_span, uuid)
+            for sub in it.children:
+                if isinstance(sub, BlockElement) and sub.get_type() == "List":
+                    walk_list(sub, depth + 1)
+
+    for ch in doc.children:
+        if not isinstance(ch, BlockElement):
+            continue
+        t = ch.get_type()
+        if t in ("Heading", "SetextHeading"):
+            s, e = ch.source_span
+            m = _UUID_RE.search(text[s:e])
+            record(f"heading L{ch.level}", ch.source_span, m.group(1) if m else None)
+        elif t == "Paragraph":
+            s, e = ch.source_span
+            m = _UUID_RE.search(text[s:e])
+            record("paragraph", ch.source_span, m.group(1) if m else None)
+        elif t == "List":
+            walk_list(ch, 0)
+
+    if not hits:
+        return f"(no matches for {query!r})"
+    truncated = len(hits) > max_results
+    out = [f"[{k}] {u or '(no marker)'} {p}" for k, u, p in hits[:max_results]]
+    if truncated:
+        out.append(f"... truncated at {max_results} of {len(hits)} matches")
+    return "\n".join(out)
+
+
+# ---------- mutating side (thin wrappers over MarkoDoc) ----------
+
+def _check_content(content) -> None:
+    """Position #4 (resolved under build discretion 2026-12-22): the
+    single-line content contract -- multi-line content is REJECTED with a
+    clear error, never silently collapsed."""
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
+    if "\n" in content or "\r" in content:
+        raise ValueError(
+            "content must be single-line (the tool's content contract); "
+            "multi-line content is rejected, not normalized")
+
+
+def _require_file(path: str) -> None:
+    """Mutating tools fail closed on a missing file -- no surprise creation."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"no such file: {path}")
+
+
+def _validate_parent(path: str, parent) -> None:
+    """Parent must be 'root' or a bullet (ListItem) uuid -- headings and
+    paragraphs are leaves (HANDOFF 6.3); everything else fails closed."""
+    if parent == "root":
+        return
+    if not isinstance(parent, str) or not parent:
+        raise ValueError("parent must be 'root' or a bullet uuid")
+    text = io.open(path, encoding="utf-8", newline="").read()
+    doc = marko.parse(text)
+    node = _find_owner(text, doc, parent)
+    if node is None:
+        raise KeyError(f"parent uuid not found: {parent}")
+    if node.get_type() != "ListItem":
+        raise ValueError(
+            f"parent must be a bullet (ListItem); got {node.get_type()} "
+            "-- headings/paragraphs are leaves")
+
+
+@server.tool()
+@wrap_errors
+def md_append(path: str, parent: str, element: str, content: str,
+              level: Optional[int] = None) -> str:
+    """Append a new element as the LAST child of `parent`; returns the minted uuid.
+
+    path: absolute path to an existing markdown file.
+    parent: "root" or a bullet uuid (headings/paragraphs are leaves -- not parents).
+    element: "heading" (requires int level), "bullet", or "paragraph".
+    content: single-line clean text; the ^[uuid] marker is added automatically.
+    Consecutive top-level bullets join one list (list-join).
+    """
+    _check_content(content)
+    _require_file(path)
+    _validate_parent(path, parent)
+    doc = MarkoDoc(path)
+    attrs = {} if level is None else {"level": level}
+    return doc.append(parent, element, content, **attrs)
+
+
+@server.tool()
+@wrap_errors
+def md_insert(path: str, parent: str, element: str, content: str,
+              level: Optional[int] = None) -> str:
+    """Insert a new element as the FIRST / immediate child of `parent`; returns
+    the minted uuid. Same contract as md_append (path/parent/element/content/level).
+    """
+    _check_content(content)
+    _require_file(path)
+    _validate_parent(path, parent)
+    doc = MarkoDoc(path)
+    attrs = {} if level is None else {"level": level}
+    return doc.insert(parent, element, content, **attrs)
+
+
+@server.tool()
+@wrap_errors
+def md_edit(path: str, uuid: str, content: str, level: Optional[int] = None) -> str:
+    """Edit an element's content, keeping its uuid marker; returns the new
+    clean content. A bullet edit replaces only the bullet's OWN text (nested
+    sub-bullets survive). Headings may re-give `level` (default keeps it).
+    """
+    _check_content(content)
+    _require_file(path)
+    doc = MarkoDoc(path)
+    attrs = {} if level is None else {"level": level}
+    return doc.edit(uuid, content, **attrs)
+
+
+@server.tool()
+@wrap_errors
+def md_delete(path: str, uuid: str) -> str:
+    """Delete an element by uuid; returns the deleted element's clean content.
+    A bullet delete removes its WHOLE SUBTREE (outliner convention); an emptied
+    List is cleaned up. The scope is exactly the addressed element -- nothing
+    wider is ever touched.
+    """
+    _require_file(path)
+    doc = MarkoDoc(path)
+    return doc.delete(uuid)
+
+
+@server.tool()
+@wrap_errors
+def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
+    """Append a whole element tree in ONE atomic call, using transient x-refs.
+
+    nodes: list of objects, each with:
+      ref     -- REQUIRED, x-prefixed transient label (e.g. "xNew Tree");
+                 request-local, never written to the document
+      element -- "heading" (requires int level 1-6), "bullet", or "paragraph"
+      content -- single-line clean text (no marker-shaped text)
+      level   -- heading level (int 1-6, for headings)
+      parent  -- optional: "root", an existing uuid, or an x-ref of another
+                 node in this call (defaults to this tool's parent param);
+                 forward refs allowed; sibling order follows the array order
+    parent: graft point -- "root" or an existing bullet uuid.
+
+    All-or-nothing: any validation failure (bad/duplicate/unknown ref, cycle,
+    bad content or level or parent) writes nothing. Returns a JSON map of
+    ref -> minted uuid for chaining follow-up calls.
+    """
+    _require_file(path)
+    doc = MarkoDoc(path)
+    result = doc.append_tree(parent, nodes)
+    return json.dumps(result, indent=2)
+
+
+def main() -> None:
+    """Entry point: run the stdio server. Supports both
+    `python -m uuid_md.mcp_server` and the `uuid-md-mcp` console script."""
+    server.run()
+
+
+if __name__ == "__main__":
+    main()

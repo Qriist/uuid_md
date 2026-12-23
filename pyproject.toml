@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uuid-md"
+version = "0.1.0"
+description = "Addressable Markdown files with UUID-based structural editing"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "marko>=2.2.6,<3",
+    "mcp>=2,<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/Qriist/uuid_md"
+Repository = "https://github.com/Qriist/uuid_md"
+Issues = "https://github.com/Qriist/uuid_md/issues"
+
+[project.scripts]
+uuid-md-mcp = "uuid_md.mcp_server:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["uuid_md*"]
