@@ -369,21 +369,22 @@ def _require_file(path: str) -> None:
 
 
 def _validate_parent(path: str, parent) -> None:
-    """Parent must be 'root' or a bullet (ListItem) uuid -- headings and
-    paragraphs are leaves (HANDOFF 6.3); everything else fails closed."""
+    """Parent model (ruled 2026-12-23): 'root', a bullet (ListItem) uuid
+    (nesting), or a heading uuid (section placement -- a derived range,
+    HANDOFF 16). Paragraphs are leaves -- rejected."""
     if parent == "root":
         return
     if not isinstance(parent, str) or not parent:
-        raise ValueError("parent must be 'root' or a bullet uuid")
+        raise ValueError("parent must be 'root', a bullet uuid, or a heading uuid")
     text = io.open(path, encoding="utf-8", newline="").read()
     doc = marko.parse(text)
     node = _find_owner(text, doc, parent)
     if node is None:
         raise KeyError(f"parent uuid not found: {parent}")
-    if node.get_type() != "ListItem":
+    if node.get_type() not in ("ListItem", "Heading", "SetextHeading"):
         raise ValueError(
-            f"parent must be a bullet (ListItem); got {node.get_type()} "
-            "-- headings/paragraphs are leaves")
+            f"parent must be 'root', a bullet (ListItem), or a heading "
+            f"(section); got {node.get_type()} -- paragraphs are leaves")
 
 
 @server.tool()
@@ -393,10 +394,15 @@ def md_append(path: str, parent: str, element: str, content: str,
     """Append a new element as the LAST child of `parent`; returns the minted uuid.
 
     path: absolute path to an existing markdown file.
-    parent: "root" or a bullet uuid (headings/paragraphs are leaves -- not parents).
+    parent: "root", a bullet uuid (the element nests under it), or a heading
+      uuid -- section placement (ruled 2026-12-23): the new element goes at
+      the END of that heading's section (a bullet joins the section's
+      trailing list). A section is the derived range: the heading plus the
+      sibling blocks up to the next same-or-higher-level heading.
     element: "heading" (requires int level), "bullet", or "paragraph".
     content: single-line clean text; the ^[uuid] marker is added automatically.
-    Consecutive top-level bullets join one list (list-join).
+    Consecutive top-level bullets join one list (list-join). Headings and
+    paragraphs cannot nest under a bullet (use root or a section parent).
     """
     _check_content(content)
     _require_file(path)
@@ -412,6 +418,11 @@ def md_insert(path: str, parent: str, element: str, content: str,
               level: Optional[int] = None) -> str:
     """Insert a new element as the FIRST / immediate child of `parent`; returns
     the minted uuid. Same contract as md_append (path/parent/element/content/level).
+
+    parent semantics (ruled 2026-12-23): "root", a bullet uuid (nesting), or a
+    heading uuid -- section placement: the new element goes at the BEGINNING of
+    that heading's section (right after the heading; a bullet joins the
+    section's leading list at position 0).
     """
     _check_content(content)
     _require_file(path)

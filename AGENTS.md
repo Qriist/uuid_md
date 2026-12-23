@@ -16,7 +16,8 @@ lives in HANDOFF.md.
 - ^[01a2a0f6-b359-7207-89e2-81a91aa3e518] **The tool** -- src/uuid_md/marko_doc.py: MarkoDoc(path)
   with insert (first child), append (last child), edit (uuid kept; a bullet edit replaces only its
   own text, nested children survive), delete (a bullet delete removes its whole subtree; an emptied
-  List is cleaned up). Parents: "root" or a bullet uuid; headings and paragraphs are leaves.
+  List is cleaned up). Parents: "root", a bullet uuid (nesting), or a heading uuid (section
+  placement over the derived range -- ruled 2026-12-23, HANDOFF 16); paragraphs are leaves.
 - ^[01a2a0f6-b35d-73ad-b2ee-7bbc46126f13] **Addressing** -- markers are internal to the addressing
   layer (position A: after the block syntax, e.g. "- ^[uuid] text"); callers pass and receive clean
   content. Markers stay inline -- ruled nonnegotiable 2026-12-22, that is how addressing works.

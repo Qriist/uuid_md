@@ -11,13 +11,15 @@ modify / delete individual bullets without the fragile exact-text edits and over
 deletions that hand-editing invites.
 
 **Repo layout (organized 2026-12-22):** `src/uuid_md/` = the importable package (`marko_doc.py`,
-`shape.py`, `uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`); `tests/` = the smoke tests;
+`shape.py`, `mcp_server.py`, `uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`);
+`pyproject.toml` at the root (distribution "uuid-md"; HANDOFF 14); `tests/` = the smoke tests;
 `AGENTS.md` = the project orientation document, built through the tool in the shaped format
 (builder: `poc/build_agents.py` -- ONE-TIME bootstrap; the file is maintained in-place through
 the verbs, ruled 2026-12-22, section 12);
 `poc/` = `rebuild_poc.py` + `AGENTS_rebuilt.md`; `references/` = the navigation reference scripts;
-`probes/` = investigation scaffolding; `mcp_server/` = the MCP server skeleton (ping only;
-surface proposal in section 9). File names within each folder are unchanged from the
+`probes/` = investigation scaffolding; `mcp_server/` = the dev harness (compatibility launcher
++ client test harness; the packaged server module lives in `src/uuid_md/mcp_server.py`).
+File names within each folder are unchanged from the
 original dump; paths in this doc reflect the organized layout.
 
 ---
@@ -142,11 +144,7 @@ These were established empirically during the build (see `probes/`):
   marker is embedded on write and stripped on read/compare. (parity strips markers before diffing)
 - **`element` = type**, with extra params as needed (heading `level`).
 - **List-join:** consecutive top-level bullets append-to-root join a single list.
-- **Parents:** `root` and `bullet` (ListItem) are the native parent types. Headings/paragraphs
-  are leaves (not parents). "section"/"group" are *derived* concepts (a heading + the sibling run
-  until the next same-or-higher-level heading), not native nodes — the rebuild used `root` for
-  top-level and the parent bullet's uuid for nesting. User: structure preservation is what matters,
-  not the names.
+- **Parents:** `root`, `bullet` (ListItem -- nesting), and -- since the 2026-12-23 ruling (section 16) -- `heading` (section placement over the derived range: the heading plus the sibling run until the next same-or-higher-level heading). Paragraphs are leaves (not parents). The rebuild used `root` for top-level and the parent bullet's uuid for nesting. User: structure preservation is what matters, not the names.
 - **insert = first/immediate child; append = last child.**
 - **delete scope:** a bullet delete removes its whole subtree (outliner convention); an emptied
   List is removed too.
@@ -193,9 +191,10 @@ Without discovery the verbs aren't usable (you can't address a target you can't 
 2. **Element types covered:** heading / bullet / paragraph only. The rebuild encountered nothing
    else. Code blocks, blockquotes, tables, and thematic breaks are **not** handled — extending
    means adding a builder + placement branch per type.
-3. **Parent types:** `root` and `bullet` only. Passing a heading/paragraph uuid as a parent is
-   not supported (they're leaves). Section/group parents would require modeling the derived
-   section ranges.
+3. **Parent types:** `root`, `bullet` (nesting), and -- since the 2026-12-23
+   ruling (section 16) -- `heading` (section placement over the derived range:
+   the heading plus sibling blocks up to the next same-or-higher-level
+   heading). Paragraphs are leaves.
 4. **Content should be clean and single-line.** The builders parse a one-line fragment
    (`- ^[uuid] {content}`); multi-line content could parse as multiple blocks. The rebuild
    normalized extracted content to single-line (whitespace collapsed).
@@ -275,7 +274,7 @@ creation) and on leaf parents (headings/paragraphs). Original proposal below.
 
 | tool | signature | returns |
 |---|---|---|
-| `md_insert(path, parent, element, content, level=None)` | parent = uuid or `"root"` | minted uuid |
+| `md_insert(path, parent, element, content, level=None)` | parent = "root", bullet uuid (nesting), or heading uuid (section -- HANDOFF 16) | minted uuid |
 | `md_append(path, parent, element, content, level=None)` | same | minted uuid |
 | `md_edit(path, uuid, content, level=None)` | bullet edit keeps children | new clean content |
 | `md_delete(path, uuid)` | bullet delete = subtree | deleted content (confirmation/undo visibility) |
@@ -425,3 +424,46 @@ markdown file INTO uuid_md format, and exporting FROM the format. Ruled design:
    `tests/_convert_export_test.py` (happy paths, all refusal modes, round-trip
    parity). Cross-reference: Qatena's autoexport direction (section 10) is the
    same shape -- files as projections.
+
+---
+
+## 16. Section-aware placement (ruled 2026-12-23)
+
+Trigger: a side session hit the known gap trying to add a rule as a top-level
+bullet under a heading's section -- `md_append` with a heading uuid as parent
+was rejected (headings were leaves). This closes the first external review's
+P2 item ("no direct section-level parent for top-level bullet insertion"),
+which had been noted in discussion but never recorded in section 13's
+deferred list -- a recording gap, closed here.
+
+**Ruling (user, verbatim):** "I agree on (a), and it should apply to both
+`insert` and `append`." -- (a) = make the tool section-aware.
+
+**Semantics:**
+- `parent` = heading uuid -> placement over the section's DERIVED RANGE: the
+  heading plus the sibling blocks up to (not including) the next top-level
+  heading of same-or-higher level -- the same range logic `md_list_bullets`'
+  section filter uses. The heading stays a leaf in the AST; this is placement
+  over the linear document, not a change to marko's block model.
+- `append` = end of the section: a bullet JOINS the section's trailing list;
+  anything else is inserted after the section's last content block. Empty
+  section: right after the heading.
+- `insert` = beginning of the section: a bullet JOINS the section's leading
+  list at position 0; anything else goes before the section's first content
+  block.
+- Deeper sub-headings do NOT terminate the parent section's range.
+- Headings/paragraphs with a section parent: same end/start placement.
+
+**Incidental tightening (surfaced, consistent with the parent model):**
+headings/paragraphs under a BULLET parent now raise (previously the core
+would have appended them into the ListItem's children -- structurally
+invalid). The parent model is now explicit and uniform: root | bullet
+(nesting, bullets only) | heading (section). Paragraphs remain leaves.
+
+**Tests:** `tests/_section_test.py` -- trailing-list join, new-list-after-
+paragraph, leading-list join, empty sections, heading/paragraph into a
+section, sub-heading range behavior, tightened parent model, uuid stability,
+shaped fixed point. NOTE: the test's content locators search MARKER-STRIPPED
+text (`content_of`) -- searching raw text for short patterns like "a5" is
+non-deterministic because a uuid's hex can contain the pattern (this bit the
+first version of the test; the placement was always correct).
