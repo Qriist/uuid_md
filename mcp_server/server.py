@@ -34,7 +34,7 @@ from marko.block import BlockElement
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import ToolError
 
-from uuid_md.marko_doc import MarkoDoc, MARK_RE, _find_with_ancestors
+from uuid_md.marko_doc import MarkoDoc, MARK_RE, _find_with_ancestors, _find_owner
 
 server = MCPServer("uuid_md")
 
@@ -323,6 +323,106 @@ def md_search(path: str, query: str, max_results: int = 50) -> str:
     if truncated:
         out.append(f"... truncated at {max_results} of {len(hits)} matches")
     return "\n".join(out)
+
+
+# ---------- mutating side (thin wrappers over MarkoDoc) ----------
+
+def _check_content(content) -> None:
+    """Position #4 (resolved under build discretion 2026-12-22): the
+    single-line content contract -- multi-line content is REJECTED with a
+    clear error, never silently collapsed."""
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
+    if "\n" in content or "\r" in content:
+        raise ValueError(
+            "content must be single-line (the tool's content contract); "
+            "multi-line content is rejected, not normalized")
+
+
+def _require_file(path: str) -> None:
+    """Mutating tools fail closed on a missing file -- no surprise creation."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"no such file: {path}")
+
+
+def _validate_parent(path: str, parent) -> None:
+    """Parent must be 'root' or a bullet (ListItem) uuid -- headings and
+    paragraphs are leaves (HANDOFF 6.3); everything else fails closed."""
+    if parent == "root":
+        return
+    if not isinstance(parent, str) or not parent:
+        raise ValueError("parent must be 'root' or a bullet uuid")
+    text = io.open(path, encoding="utf-8", newline="").read()
+    doc = marko.parse(text)
+    node = _find_owner(text, doc, parent)
+    if node is None:
+        raise KeyError(f"parent uuid not found: {parent}")
+    if node.get_type() != "ListItem":
+        raise ValueError(
+            f"parent must be a bullet (ListItem); got {node.get_type()} "
+            "-- headings/paragraphs are leaves")
+
+
+@server.tool()
+@wrap_errors
+def md_append(path: str, parent: str, element: str, content: str,
+              level: Optional[int] = None) -> str:
+    """Append a new element as the LAST child of `parent`; returns the minted uuid.
+
+    path: absolute path to an existing markdown file.
+    parent: "root" or a bullet uuid (headings/paragraphs are leaves -- not parents).
+    element: "heading" (requires int level), "bullet", or "paragraph".
+    content: single-line clean text; the ^[uuid] marker is added automatically.
+    Consecutive top-level bullets join one list (list-join).
+    """
+    _check_content(content)
+    _require_file(path)
+    _validate_parent(path, parent)
+    doc = MarkoDoc(path)
+    attrs = {} if level is None else {"level": level}
+    return doc.append(parent, element, content, **attrs)
+
+
+@server.tool()
+@wrap_errors
+def md_insert(path: str, parent: str, element: str, content: str,
+              level: Optional[int] = None) -> str:
+    """Insert a new element as the FIRST / immediate child of `parent`; returns
+    the minted uuid. Same contract as md_append (path/parent/element/content/level).
+    """
+    _check_content(content)
+    _require_file(path)
+    _validate_parent(path, parent)
+    doc = MarkoDoc(path)
+    attrs = {} if level is None else {"level": level}
+    return doc.insert(parent, element, content, **attrs)
+
+
+@server.tool()
+@wrap_errors
+def md_edit(path: str, uuid: str, content: str, level: Optional[int] = None) -> str:
+    """Edit an element's content, keeping its uuid marker; returns the new
+    clean content. A bullet edit replaces only the bullet's OWN text (nested
+    sub-bullets survive). Headings may re-give `level` (default keeps it).
+    """
+    _check_content(content)
+    _require_file(path)
+    doc = MarkoDoc(path)
+    attrs = {} if level is None else {"level": level}
+    return doc.edit(uuid, content, **attrs)
+
+
+@server.tool()
+@wrap_errors
+def md_delete(path: str, uuid: str) -> str:
+    """Delete an element by uuid; returns the deleted element's clean content.
+    A bullet delete removes its WHOLE SUBTREE (outliner convention); an emptied
+    List is cleaned up. The scope is exactly the addressed element -- nothing
+    wider is ever touched.
+    """
+    _require_file(path)
+    doc = MarkoDoc(path)
+    return doc.delete(uuid)
 
 
 if __name__ == "__main__":

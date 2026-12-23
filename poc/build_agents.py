@@ -164,9 +164,14 @@ doc.append("root", "bullet",
     "coverage only (no code blocks, blockquotes, tables); root/bullet parents only; "
     "single-line content contract; whole-file re-parse per call (O(n^2) at scale).")
 doc.append("root", "bullet",
-    "**Work items (awaiting sign-off)** -- the MCP server surface (HANDOFF section 9: four "
-    "mutating verbs + navigation reads: list_sections, list_bullets, get, search); "
-    "marker-shape tuning if readability still suffers after shaping.")
+    "**MCP server surface (built 2026-12-22 under build discretion)** -- mcp_server/server.py "
+    "(mcp 2.x, stdio): read side md_list_sections / md_list_bullets / md_get / md_search; "
+    "mutating side md_insert / md_append / md_edit / md_delete; md_ping. Fail-closed "
+    "everywhere; multi-line content rejected (position #4, resolved under discretion); "
+    "mutators refuse missing files and leaf parents. Proposal + rationale: HANDOFF section 9.")
+doc.append("root", "bullet",
+    "**Work items (awaiting sign-off)** -- marker-shape tuning if readability still suffers "
+    "after shaping; a batch/append-many verb if the PoC shows the need (HANDOFF 6.5).")
 
 # ---------- verify ----------
 text = io.open(AGENTS, encoding="utf-8", newline="").read()

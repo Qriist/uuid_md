@@ -253,10 +253,13 @@ the tests self-bootstrap that path.
 
 ## 9. MCP server surface — PROPOSED 2026-12-22 (recorded; awaiting sign-off)
 
-Status: proposal recorded, NOT ruled. Open question flagged at proposal time: position #4
-(reject vs normalize multi-line content). Skeleton server built and ping-verified
-(`mcp_server/server.py`, stdio, mcp 2.x `MCPServer`; client smoke test
-`mcp_server/_ping_test.py` passes) — ping-only on purpose, no real tools yet.
+Status: surface IMPLEMENTED 2026-12-22 under build discretion ("go ahead and build as you
+see fit, incrementally, one tool at a time"): all eight tools + md_ping are live in
+`mcp_server/server.py` (mcp 2.x MCPServer, stdio). Each tool was client-tested
+(`mcp_server/_tool_test.py`) and the server cycled (extension disable/enable) between
+builds. Position #4 was resolved under that discretion: multi-line content is REJECTED
+(not normalized). Mutating tools additionally fail closed on a missing file (no surprise
+creation) and on leaf parents (headings/paragraphs). Original proposal below.
 
 ### Read side (navigation — without this the verbs aren't usable)
 
