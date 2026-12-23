@@ -1,0 +1,310 @@
+"""marko_doc — a bullet-level markdown addressing/editing bridge built on marko.
+
+Model: marko parses (markdown -> AST); the tool mutates the AST; marko's
+MarkdownRenderer serializes back (AST -> markdown). Elements carry an internal
+^[uuid] marker (prepended to the element's content, after block syntax) that the
+addressing layer uses to locate parent/subject. The marker is internal: content
+handed to/from callers is clean (marker stripped).
+
+Core verbs (the PoC scope): insert, append. (edit/delete follow the same
+addressing mechanism and are added after the PoC is validated.)
+
+Element types: "heading" (attr: level), "bullet", "paragraph".
+Parent: a uuid string, or "root" for the document root.
+Position: insert = first/immediate child; append = last child.
+"""
+import io
+import os
+import re
+import sys
+
+import marko
+from marko.block import BlockElement
+from marko.md_renderer import MarkdownRenderer
+
+# --- uuid minting: local uuid7 module ---
+# (uuid7.py in this package is copied from Qatena's qatena/uuid7.py, stdlib-only;
+#  swap for any UUIDv7 source if preferred — the format is the standard 8-4-4-4-12.)
+from .uuid7 import new_uuid7
+
+# marker: ^[<uuid>]  (uuid = 32 hex + 4 hyphens = 36 chars)
+_UUID36 = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+MARK_RE = re.compile(r"\^\[" + _UUID36 + r"\]\s*")
+MARK_PLAIN_RE = re.compile(r"\^\[" + _UUID36 + r"\]")
+
+
+def mint() -> str:
+    return new_uuid7()
+
+
+def _bchildren(el):
+    return [c for c in (getattr(el, "children", []) or []) if isinstance(c, BlockElement)]
+
+
+def _is_block(el):
+    return isinstance(el, BlockElement)
+
+
+def strip_marker(text: str) -> str:
+    """Remove a leading ^[uuid] marker (and its trailing space) from content."""
+    return MARK_RE.sub("", text, count=1)
+
+
+def _norm_inline(s: str) -> str:
+    """Collapse whitespace runs to single spaces and strip (semantic content)."""
+    return re.sub(r"\s+", " ", s).strip()
+
+
+class MarkoDoc:
+    """A markdown document addressed and edited through marko."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    # ---- io (read-before-write: build full text, then write) ----
+    def _load(self) -> str:
+        if not os.path.exists(self.path):
+            return ""
+        return io.open(self.path, encoding="utf-8", newline="").read()
+
+    def _save(self, text: str) -> None:
+        # construct-then-write; newline="" preserves the \n we render (LF file)
+        with io.open(self.path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    def _parse(self, text: str):
+        return marko.parse(text)
+
+    def _render(self, doc) -> str:
+        return MarkdownRenderer().render(doc)
+
+    # ---- addressing: find the element node that owns a uuid marker ----
+    def find_by_uuid(self, uuid: str):
+        text = self._load()
+        doc = self._parse(text)
+        return _find_owner(text, doc, uuid)
+
+    # ---- node construction from a content fragment ----
+    def _build_heading(self, uuid, content, level):
+        frag = f"{'#' * level} ^[{uuid}] {content}\n"
+        return self._parse(frag).children[0]
+
+    def _build_paragraph(self, uuid, content):
+        frag = f"^[{uuid}] {content}\n"
+        return self._parse(frag).children[0]
+
+    def _build_bullet_list(self, uuid, content):
+        """Return (List_node, ListItem_node) for a fresh bullet."""
+        frag = f"- ^[{uuid}] {content}\n"
+        lst = self._parse(frag).children[0]
+        item = lst.children[0]
+        return lst, item
+
+    # ---- the two core verbs ----
+    def insert(self, parent, element, content, **attrs) -> str:
+        return self._mutate(parent, element, content, position="first", **attrs)
+
+    def append(self, parent, element, content, **attrs) -> str:
+        return self._mutate(parent, element, content, position="last", **attrs)
+
+    def edit(self, uuid: str, content: str, **attrs):
+        """Replace an element's content, keeping its uuid marker.
+        Bullet: replaces only the bullet's OWN text (nested sub-bullets survive).
+        Heading: 'level' may be re-given (default keeps the original level).
+        Returns the new clean content (unchanged uuid)."""
+        text = self._load()
+        doc = self._parse(text)
+        owner, ancestors = _find_with_ancestors(text, doc, uuid)
+        if owner is None:
+            raise KeyError(f"uuid not found: {uuid}")
+        t = owner.get_type()
+        if t == "ListItem":
+            para = next((c for c in _bchildren(owner) if c.get_type() == "Paragraph"), None)
+            if para is None:
+                raise ValueError("bullet has no paragraph to edit")
+            new_para = self._parse(f"^[{uuid}] {content}\n").children[0]
+            owner.children[owner.children.index(para)] = new_para
+        elif t in ("Heading", "SetextHeading"):
+            level = attrs.get("level", getattr(owner, "level", 1))
+            new = self._build_heading(uuid, content, level)
+            parent = ancestors[-1]
+            parent.children[parent.children.index(owner)] = new
+        elif t == "Paragraph":
+            new = self._build_paragraph(uuid, content)
+            parent = ancestors[-1]
+            parent.children[parent.children.index(owner)] = new
+        else:
+            raise ValueError(f"cannot edit element type: {t}")
+        self._save(self._render(doc))
+        return content
+
+    def delete(self, uuid: str):
+        """Delete an element by uuid. Deleting a bullet removes its whole
+        subtree (nested sub-bullets go with it); if a List is left empty it is
+        removed too. Returns the deleted element's clean content."""
+        text = self._load()
+        doc = self._parse(text)
+        owner, ancestors = _find_with_ancestors(text, doc, uuid)
+        if owner is None:
+            raise KeyError(f"uuid not found: {uuid}")
+        t = owner.get_type()
+        # capture clean content before removal
+        if t == "ListItem":
+            para = next((c for c in _bchildren(owner) if c.get_type() == "Paragraph"), None)
+            content = ""
+            if para is not None and para.source_span:
+                s, e = para.source_span
+                content = _norm_inline(MARK_RE.sub("", text[s:e], count=1))
+        elif t in ("Heading", "SetextHeading"):
+            s, e = owner.source_span
+            content = _norm_inline(MARK_RE.sub("", re.sub(r"^#+\s*", "", text[s:e]), count=1))
+        elif t == "Paragraph":
+            s, e = owner.source_span
+            content = _norm_inline(MARK_RE.sub("", text[s:e], count=1))
+        else:
+            raise ValueError(f"cannot delete element type: {t}")
+        # remove from parent
+        parent = ancestors[-1]
+        del parent.children[parent.children.index(owner)]
+        # cascade: if a List was left with no items, drop the empty List
+        if t == "ListItem" and parent.get_type() == "List":
+            if not any(_is_block(c) and c.get_type() == "ListItem" for c in parent.children):
+                if len(ancestors) >= 2:
+                    gparent = ancestors[-2]
+                    del gparent.children[gparent.children.index(parent)]
+        self._save(self._render(doc))
+        return content
+
+    def _mutate(self, parent, element, content, position, **attrs) -> str:
+        if element not in ("heading", "bullet", "paragraph"):
+            raise ValueError(f"unknown element type: {element!r}")
+        uuid = mint()
+        text = self._load()
+        doc = self._parse(text)
+        root = doc  # Document node; children are top-level blocks
+
+        if parent != "root":
+            node = _find_owner(text, doc, parent)
+            if node is None:
+                raise KeyError(f"parent uuid not found: {parent}")
+        else:
+            node = root
+
+        if element == "heading":
+            level = attrs.get("level")
+            if not isinstance(level, int):
+                raise ValueError("heading requires an int 'level'")
+            new = self._build_heading(uuid, content, level)
+            self._place(node, new, position, is_bullet=False)
+        elif element == "paragraph":
+            new = self._build_paragraph(uuid, content)
+            self._place(node, new, position, is_bullet=False)
+        elif element == "bullet":
+            lst, item = self._build_bullet_list(uuid, content)
+            if parent == "root":
+                self._place_bullet_root(root, item, lst, position)
+            else:
+                # parent is a bullet (ListItem) -> nested list under it
+                self._place_bullet_under_item(node, item, lst, position)
+
+        out = self._render(doc)
+        self._save(out)
+        return uuid
+
+    # ---- placement helpers ----
+    def _place(self, node, new, position, is_bullet):
+        """Place a non-bullet node (heading/paragraph) under/after `node`."""
+        kids = node.children
+        if position == "first":
+            kids.insert(0, new)
+        else:
+            kids.append(new)
+        # NOTE: for root-level heading/paragraph this appends to Document.children.
+        # For a non-root, non-bullet parent this is not a supported nesting case
+        # (headings/paragraphs are leaves); callers should use root or a bullet.
+
+    def _place_bullet_root(self, root, item, lst, position):
+        """Append/insert a bullet at document root, joining a trailing List."""
+        kids = root.children
+        # find last content child (ignore trailing BlankLine)
+        last = None
+        for c in kids:
+            if _is_block(c) and c.get_type() != "BlankLine":
+                last = c
+        if last is not None and last.get_type() == "List":
+            target = last.children  # join existing list
+        else:
+            target = None
+        if target is not None:
+            if position == "first":
+                target.insert(0, item)
+            else:
+                target.append(item)
+        else:
+            # new list; place the whole List node among root's children
+            if position == "first":
+                kids.insert(0, lst)
+            else:
+                kids.append(lst)
+
+    def _place_bullet_under_item(self, parent_item, item, lst, position):
+        """Add a sub-bullet under a parent bullet (ListItem)."""
+        kids = parent_item.children
+        nested = next((c for c in kids if _is_block(c) and c.get_type() == "List"), None)
+        if nested is not None:
+            tgt = nested.children
+            if position == "first":
+                tgt.insert(0, item)
+            else:
+                tgt.append(item)
+        else:
+            if position == "first":
+                kids.insert(0, lst)
+            else:
+                kids.append(lst)
+
+
+def _find_with_ancestors(text: str, doc, uuid: str):
+    """Return (element_node, ancestors) for the element whose OWN content begins
+    with the ^[uuid] marker. `ancestors` is the list of ancestor nodes, root
+    first, so ancestors[-1] is the direct parent. Excludes nested children (a
+    parent bullet does not 'own' a marker that lives in its nested sub-bullet)."""
+    mark = f"^[{uuid}]"
+    pos = text.find(mark)
+    if pos < 0:
+        return (None, None)
+    found = [None]
+
+    def own_span(el):
+        t = el.get_type()
+        if t in ("Heading", "SetextHeading"):
+            return el.source_span
+        if t == "ListItem":
+            for ch in _bchildren(el):
+                if ch.get_type() == "Paragraph":
+                    return ch.source_span
+            return None
+        if t == "Paragraph":
+            return el.source_span
+        return None
+
+    def walk(el, ancestors):
+        if found[0] is not None:
+            return
+        if not _is_block(el):
+            return
+        sp = own_span(el)
+        if sp and sp[0] <= pos < sp[1]:
+            found[0] = (el, ancestors)
+            return
+        for ch in _bchildren(el):
+            walk(ch, ancestors + [el])
+            if found[0] is not None:
+                return
+
+    walk(doc, [])
+    return found[0] if found[0] else (None, None)
+
+
+def _find_owner(text: str, doc, uuid: str):
+    return _find_with_ancestors(text, doc, uuid)[0]
