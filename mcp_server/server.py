@@ -21,6 +21,7 @@ import io
 import os
 import re
 import sys
+from typing import Optional
 
 # --- bootstrap: make the uuid_md package importable without env PYTHONPATH
 # (same self-bootstrapping discipline as the repo's other entry scripts) ---
@@ -54,11 +55,13 @@ def _load_text(path: str) -> str:
 
 def _content_of(text: str, span) -> str:
     """Clean content for a block span: strip the leading marker, collapse
-    whitespace (markers stay internal; callers see clean text)."""
+    whitespace (wrapped sources put newlines in the span; callers always see
+    clean single-line text -- markers stay internal)."""
     s, e = span
     raw = text[s:e]
     raw = re.sub(r"^#+\s*", "", raw)  # heading syntax, if any
-    return MARK_RE.sub("", raw, count=1).strip()
+    raw = MARK_RE.sub("", raw, count=1)
+    return re.sub(r"\s+", " ", raw).strip()
 
 
 def _uuid_of(content_raw: str):
@@ -120,6 +123,81 @@ def md_list_sections(path: str) -> str:
         lines.append(f"{indent}[{ch.level}] {uuid or '(no marker)'} {content}")
     if not lines:
         return "(no headings found)"
+    return "\n".join(lines)
+
+
+@server.tool()
+@wrap_errors
+def md_list_bullets(path: str, section: Optional[str] = None) -> str:
+    """List the bullets (list items) of a markdown file, in document order:
+    depth-indented uuid + content preview (first ~80 chars, clean content).
+
+    section: optional heading uuid (from md_list_sections) -- restrict to that
+    heading's section (from the heading until the next same-or-higher-level
+    heading). Without it, all bullets in the file.
+
+    Use md_get for an element's full content.
+    """
+    text = _load_text(path)
+    doc = marko.parse(text)
+
+    target_level = None
+    if section is not None:
+        for ch in doc.children:
+            if isinstance(ch, BlockElement) and ch.get_type() in ("Heading", "SetextHeading"):
+                s, e = ch.source_span
+                m = _UUID_RE.search(text[s:e])
+                if m and m.group(1) == section:
+                    target_level = ch.level
+                    break
+        if target_level is None:
+            raise KeyError(f"section heading not found: {section}")
+
+    bullets = []
+
+    def collect_list(list_node, depth):
+        for it in list_node.children:
+            if not (isinstance(it, BlockElement) and it.get_type() == "ListItem"):
+                continue
+            bullets.append((depth, it))
+            for sub in it.children:
+                if isinstance(sub, BlockElement) and sub.get_type() == "List":
+                    collect_list(sub, depth + 1)
+
+    phase = "inside" if section is None else "before"
+    for ch in doc.children:
+        if not isinstance(ch, BlockElement):
+            continue
+        t = ch.get_type()
+        if t in ("Heading", "SetextHeading"):
+            if section is not None:
+                if phase == "before":
+                    s, e = ch.source_span
+                    m = _UUID_RE.search(text[s:e])
+                    if m and m.group(1) == section:
+                        phase = "inside"
+                else:  # inside -> terminate at next same-or-higher heading
+                    if ch.level <= target_level:
+                        phase = "done"
+            if phase == "done":
+                break
+            continue
+        if phase == "inside" and t == "List":
+            collect_list(ch, 0)
+        if phase == "done":
+            break
+
+    if not bullets:
+        return "(no bullets found)"
+    lines = []
+    for depth, item in bullets:
+        para = next((c for c in item.children
+                     if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
+        content = _content_of(text, para.source_span) if para else ""
+        s, e = para.source_span if para else (0, 0)
+        uuid = _uuid_of(text[s:e]) if para else None
+        preview = content[:80] + ("..." if len(content) > 80 else "")
+        lines.append(f"{'  ' * depth}[{uuid or '(no marker)'}] {preview}")
     return "\n".join(lines)
 
 
