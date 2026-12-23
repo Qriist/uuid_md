@@ -28,7 +28,8 @@ from marko.block import BlockElement
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import ToolError
 
-from uuid_md.marko_doc import MarkoDoc, MARK_RE, _find_with_ancestors, _find_owner
+from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
+                               _find_owner, convert_markdown, export_clean)
 
 server = MCPServer("uuid_md")
 
@@ -442,6 +443,44 @@ def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
     _require_file(path)
     doc = MarkoDoc(path)
     result = doc.append_tree(parent, nodes)
+    return json.dumps(result, indent=2)
+
+
+@server.tool()
+@wrap_errors
+def md_convert(source: str, target: str) -> str:
+    """Convert an arbitrary (plain) markdown file INTO uuid_md format.
+
+    Extracts the supported elements (headings / bullets / paragraphs, with
+    nesting) and re-emits them with fresh markers and shaped emission, in one
+    atomic call. The source is read-only.
+
+    Fail closed (ruled 2026-12-23): refuses if target exists (no overwrites),
+    if source already contains uuid markers (already our format), if source
+    is not LF-only, if source contains unsupported block content (code
+    blocks / quotes / tables / thematic breaks / HTML -- all offenders named,
+    never silently dropped), or if source has no supported elements.
+
+    source / target: file paths (absolute preferred). Returns a JSON summary.
+    """
+    result = convert_markdown(source, target)
+    return json.dumps(result, indent=2)
+
+
+@server.tool()
+@wrap_errors
+def md_export(path: str, target: str) -> str:
+    """Export a uuid_md file OUT of the format: strip every ^[uuid] marker
+    (and its trailing space) into clean plain markdown.
+
+    Layout is preserved -- the source is already shaped; prettification is
+    other tools' job (ruled 2026-12-23). The marked file stays the source of
+    truth; this is a one-way projection. Refuses if target exists (no
+    overwrites) or if the source is not LF-only / has duplicate markers.
+
+    path: the uuid_md file. target: output path. Returns a JSON summary.
+    """
+    result = export_clean(path, target)
     return json.dumps(result, indent=2)
 
 
