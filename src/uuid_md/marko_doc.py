@@ -6,8 +6,21 @@ MarkdownRenderer serializes back (AST -> markdown). Elements carry an internal
 addressing layer uses to locate parent/subject. The marker is internal: content
 handed to/from callers is clean (marker stripped).
 
-Core verbs (the PoC scope): insert, append. (edit/delete follow the same
-addressing mechanism and are added after the PoC is validated.)
+Verbs: insert, append, edit, delete (single-element), and append_tree (a whole
+element tree in one atomic call, using request-local x-prefixed transient refs
+-- HANDOFF section 13).
+
+Fail-closed invariants (HANDOFF sections 12-13):
+- writes are atomic (temp file + fsync + os.replace; a failed write never
+  truncates the target);
+- existing uuids never shift under in-place maintenance (uuid stability is a
+  project invariant); only new elements mint;
+- documents must be LF-only (position resolution assumes LF);
+- duplicate markers are rejected (addressing requires uniqueness);
+- mutation refuses files containing unsupported block types (code blocks,
+  quotes, thematic breaks, HTML, link-ref defs -- HANDOFF 6.2);
+- content is single-line and must not contain marker-shaped text;
+- heading levels are ints in 1..6.
 
 Element types: "heading" (attr: level), "bullet", "paragraph".
 Parent: a uuid string, or "root" for the document root.
@@ -16,7 +29,9 @@ Position: insert = first/immediate child; append = last child.
 import io
 import os
 import re
+import stat
 import sys
+import tempfile
 
 import marko
 from marko.block import BlockElement
@@ -56,6 +71,55 @@ def _norm_inline(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+# --- fail-closed validation helpers (HANDOFF section 13) ---
+
+_UUID_SHAPE = re.compile(_UUID36)
+
+_UNSUPPORTED_BLOCKS = frozenset({
+    "CodeBlock", "FencedCode", "Quote", "ThematicBreak", "HTMLBlock", "LinkRefDef",
+})
+
+
+def _check_content(content, what: str = "content") -> None:
+    """The single-line content contract: content must be a single-line string
+    and must not contain marker-shaped text (a second marker would corrupt
+    addressing)."""
+    if not isinstance(content, str):
+        raise ValueError(f"{what} must be a string")
+    if "\n" in content or "\r" in content:
+        raise ValueError(f"{what} must be single-line (the tool's content contract)")
+    if MARK_PLAIN_RE.search(content):
+        raise ValueError(f"{what} must not contain marker-shaped ^[uuid] text")
+
+
+def _check_marker_uniqueness(text: str) -> None:
+    """Addressing requires uniqueness: any marker appearing more than once in
+    the document is rejected before mutation, with the offenders named."""
+    counts = {}
+    for m in MARK_PLAIN_RE.finditer(text):
+        counts[m.group(0)] = counts.get(m.group(0), 0) + 1
+    dups = {k: v for k, v in counts.items() if v > 1}
+    if dups:
+        raise ValueError(
+            f"duplicate uuid markers in document (ambiguous addressing): {dups}")
+
+
+def _check_supported_blocks(doc) -> None:
+    """Mutation refuses files containing block types outside the supported
+    subset (HANDOFF 6.2): whole-document re-emission must not touch
+    code blocks, quotes, thematic breaks, HTML, or link-ref defs."""
+    def walk(el):
+        for ch in _bchildren(el):
+            t = ch.get_type()
+            if t in _UNSUPPORTED_BLOCKS:
+                raise ValueError(
+                    f"unsupported markdown block in document: {t} at "
+                    f"{ch.source_span} -- mutation refuses files outside the "
+                    f"supported subset (HANDOFF 6.2)")
+            walk(ch)
+    walk(doc)
+
+
 class MarkoDoc:
     """A markdown document addressed and edited through marko."""
 
@@ -66,18 +130,51 @@ class MarkoDoc:
     def _load(self) -> str:
         if not os.path.exists(self.path):
             return ""
-        return io.open(self.path, encoding="utf-8", newline="").read()
+        text = io.open(self.path, encoding="utf-8", newline="").read()
+        if "\r" in text:
+            raise ValueError(
+                "file is not LF-only (CR found) -- source-position resolution "
+                "assumes LF (HANDOFF 6.1); convert the file to LF before use")
+        return text
 
     def _save(self, text: str) -> None:
-        # construct-then-write; newline="" preserves the \n we render (LF file)
-        with io.open(self.path, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        """Atomic write: temp file in the same directory, fsync, then
+        os.replace. A failed or interrupted write never truncates the target
+        (HANDOFF 13). Target permissions are preserved (mkstemp is 0600)."""
+        directory = os.path.dirname(os.path.abspath(self.path)) or "."
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".marko_doc_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(self.path):
+                try:
+                    os.chmod(tmp, stat.S_IMODE(os.stat(self.path).st_mode))
+                except OSError:
+                    pass
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def _parse(self, text: str):
         return marko.parse(text)
 
     def _render(self, doc) -> str:
         return MarkdownRenderer().render(doc)
+
+    def _load_mut(self):
+        """Load + validate for a mutation path: LF-only, marker uniqueness,
+        supported block subset. Returns (text, doc)."""
+        text = self._load()
+        doc = self._parse(text)
+        _check_marker_uniqueness(text)
+        _check_supported_blocks(doc)
+        return text, doc
 
     def _emit(self, doc) -> str:
         """The save path: collapse wrapped inline text to single lines,
@@ -121,8 +218,8 @@ class MarkoDoc:
         Bullet: replaces only the bullet's OWN text (nested sub-bullets survive).
         Heading: 'level' may be re-given (default keeps the original level).
         Returns the new clean content (unchanged uuid)."""
-        text = self._load()
-        doc = self._parse(text)
+        _check_content(content, "edit content")
+        text, doc = self._load_mut()
         owner, ancestors = _find_with_ancestors(text, doc, uuid)
         if owner is None:
             raise KeyError(f"uuid not found: {uuid}")
@@ -151,8 +248,7 @@ class MarkoDoc:
         """Delete an element by uuid. Deleting a bullet removes its whole
         subtree (nested sub-bullets go with it); if a List is left empty it is
         removed too. Returns the deleted element's clean content."""
-        text = self._load()
-        doc = self._parse(text)
+        text, doc = self._load_mut()
         owner, ancestors = _find_with_ancestors(text, doc, uuid)
         if owner is None:
             raise KeyError(f"uuid not found: {uuid}")
@@ -184,12 +280,139 @@ class MarkoDoc:
         self._save(self._emit(doc))
         return content
 
+    def append_tree(self, parent, nodes) -> dict:
+        """Build a whole element tree in ONE parse/mutate/render/save cycle.
+
+        parent: graft point -- "root" or an existing bullet (ListItem) uuid.
+        nodes: list of dicts, each:
+            ref     -- REQUIRED, x-prefixed transient label (e.g. "xNew Tree");
+                       request-local, never written to the document
+            element -- "heading" (requires int level 1..6), "bullet", "paragraph"
+            content -- single-line clean text, no marker-shaped text
+            level   -- heading level (int 1..6)
+            parent  -- optional: "root", an existing uuid, or an x-ref of
+                       another node in this call (default: this verb's parent)
+        Returns {ref: minted uuid}. All-or-nothing: any validation failure
+        (bad ref, duplicate ref, unknown ref, cycle, bad content/level/parent)
+        writes nothing. Sibling document order follows the nodes array order;
+        forward refs are allowed (placement attaches with the parent node).
+        """
+        if not isinstance(nodes, list) or not nodes:
+            raise ValueError("nodes must be a non-empty list")
+        text, doc = self._load_mut()
+
+        # graft point
+        if parent == "root":
+            pass
+        else:
+            if not isinstance(parent, str) or not parent:
+                raise ValueError("tree parent must be 'root' or an existing bullet uuid")
+            graft = _find_owner(text, doc, parent)
+            if graft is None:
+                raise KeyError(f"tree parent uuid not found: {parent}")
+            if graft.get_type() != "ListItem":
+                raise ValueError("tree parent must be 'root' or an existing bullet (ListItem)")
+
+        # pass 1: validate schemas, mint uuids, build nodes
+        ref_map = {}   # ref -> (el, uuid, element, lst)
+        order = []
+        seen_refs = set()
+        for i, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                raise ValueError(f"node {i}: must be an object")
+            ref = node.get("ref")
+            element = node.get("element")
+            content = node.get("content")
+            nparent = node.get("parent", parent)
+            if not isinstance(ref, str) or not ref.startswith("x") or len(ref) < 2:
+                raise ValueError(
+                    f"node {i}: ref must be an x-prefixed label (e.g. 'xNew Tree'), got {ref!r}")
+            if ref in seen_refs:
+                raise ValueError(f"node {i}: duplicate ref {ref!r}")
+            seen_refs.add(ref)
+            if element not in ("heading", "bullet", "paragraph"):
+                raise ValueError(f"node {i} ({ref}): unknown element type {element!r}")
+            _check_content(content, f"node {i} ({ref}) content")
+            level = None
+            if element == "heading":
+                level = node.get("level")
+                if not isinstance(level, int) or not 1 <= level <= 6:
+                    raise ValueError(f"node {i} ({ref}): heading requires int level in 1..6")
+            if not isinstance(nparent, str) or not nparent:
+                raise ValueError(
+                    f"node {i} ({ref}): parent must be 'root', a uuid, or an x-ref")
+            if nparent == "root":
+                pkind = ("root", None)
+            elif nparent.startswith("x"):
+                pkind = ("ref", nparent)
+                if nparent == ref:
+                    raise ValueError(f"node {i} ({ref}): self-parent")
+            elif _UUID_SHAPE.fullmatch(nparent):
+                pkind = ("uuid", nparent)
+            else:
+                raise ValueError(
+                    f"node {i} ({ref}): parent {nparent!r} is not 'root', a uuid, or an x-ref")
+            uuid = mint()
+            if element == "heading":
+                el = self._build_heading(uuid, content, level)
+            elif element == "paragraph":
+                el = self._build_paragraph(uuid, content)
+            else:
+                lst, el = self._build_bullet_list(uuid, content)
+            ref_map[ref] = (el, uuid, element, lst if element == "bullet" else None, nparent)
+            order.append(ref)
+
+        # cycle check on the ref-parent graph
+        for ref in order:
+            pspec = ref_map[ref][4]
+            if not pspec.startswith("x"):
+                continue
+            seen = set()
+            cur = ref
+            while True:
+                if cur in seen:
+                    raise ValueError(f"ref cycle involving {cur!r}")
+                seen.add(cur)
+                pk = ref_map[cur][4]
+                if not pk.startswith("x"):
+                    break
+                if pk not in ref_map:
+                    raise ValueError(f"node {cur!r}: parent ref {pk!r} not declared")
+                cur = pk
+
+        # pass 2: place in array order (forward refs attach with the parent node)
+        for ref in order:
+            el, uuid, element, lst, pspec = ref_map[ref]
+            if pspec == "root":
+                if element == "bullet":
+                    self._place_bullet_root(doc, el, lst, "last")
+                else:
+                    self._place(doc, el, "last", is_bullet=False)
+                continue
+            if pspec.startswith("x"):
+                if pspec not in ref_map:
+                    raise ValueError(f"node {ref!r}: parent ref {pspec!r} not declared")
+                target = ref_map[pspec][0]
+            else:  # existing uuid
+                target = _find_owner(text, doc, pspec)
+                if target is None:
+                    raise KeyError(f"parent uuid not found: {pspec}")
+            if target.get_type() != "ListItem":
+                raise ValueError(f"parent {pspec!r} is not a bullet (ListItem)")
+            if element != "bullet":
+                raise ValueError(
+                    f"node {ref!r}: only bullets can nest under a bullet; got {element}")
+            self._place_bullet_under_item(target, el, lst, "last")
+
+        self._save(self._emit(doc))
+        return {ref: ref_map[ref][1] for ref in order}
+
     def _mutate(self, parent, element, content, position, **attrs) -> str:
         if element not in ("heading", "bullet", "paragraph"):
             raise ValueError(f"unknown element type: {element!r}")
+        _check_content(content, "content")
         uuid = mint()
-        text = self._load()
-        doc = self._parse(text)
+        text, doc = self._load_mut()
         root = doc  # Document node; children are top-level blocks
 
         if parent != "root":
@@ -201,8 +424,8 @@ class MarkoDoc:
 
         if element == "heading":
             level = attrs.get("level")
-            if not isinstance(level, int):
-                raise ValueError("heading requires an int 'level'")
+            if not isinstance(level, int) or not 1 <= level <= 6:
+                raise ValueError("heading requires an int 'level' in 1..6")
             new = self._build_heading(uuid, content, level)
             self._place(node, new, position, is_bullet=False)
         elif element == "paragraph":
@@ -278,6 +501,10 @@ def _find_with_ancestors(text: str, doc, uuid: str):
     first, so ancestors[-1] is the direct parent. Excludes nested children (a
     parent bullet does not 'own' a marker that lives in its nested sub-bullet)."""
     mark = f"^[{uuid}]"
+    n = text.count(mark)
+    if n > 1:
+        raise ValueError(
+            f"uuid appears {n} times in the document -- ambiguous address: {uuid}")
     pos = text.find(mark)
     if pos < 0:
         return (None, None)

@@ -18,6 +18,7 @@ Requires: mcp 2.x (FastMCP is renamed MCPServer in v2).
 """
 import functools
 import io
+import json
 import os
 import re
 import sys
@@ -423,6 +424,32 @@ def md_delete(path: str, uuid: str) -> str:
     _require_file(path)
     doc = MarkoDoc(path)
     return doc.delete(uuid)
+
+
+@server.tool()
+@wrap_errors
+def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
+    """Append a whole element tree in ONE atomic call, using transient x-refs.
+
+    nodes: list of objects, each with:
+      ref     -- REQUIRED, x-prefixed transient label (e.g. "xNew Tree");
+                 request-local, never written to the document
+      element -- "heading" (requires int level 1-6), "bullet", or "paragraph"
+      content -- single-line clean text (no marker-shaped text)
+      level   -- heading level (int 1-6, for headings)
+      parent  -- optional: "root", an existing uuid, or an x-ref of another
+                 node in this call (defaults to this tool's parent param);
+                 forward refs allowed; sibling order follows the array order
+    parent: graft point -- "root" or an existing bullet uuid.
+
+    All-or-nothing: any validation failure (bad/duplicate/unknown ref, cycle,
+    bad content or level or parent) writes nothing. Returns a JSON map of
+    ref -> minted uuid for chaining follow-up calls.
+    """
+    _require_file(path)
+    doc = MarkoDoc(path)
+    result = doc.append_tree(parent, nodes)
+    return json.dumps(result, indent=2)
 
 
 if __name__ == "__main__":

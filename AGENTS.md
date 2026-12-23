@@ -110,11 +110,19 @@ lives in HANDOFF.md.
 - ^[01a2a0f6-b42b-728e-9597-ce02f9b7b26d] **Known edges** -- LF-assumed position resolution;
   heading/bullet/paragraph element coverage only (no code blocks, blockquotes, tables); root/bullet
   parents only; single-line content contract; whole-file re-parse per call (O(n^2) at scale).
-- ^[01a2a0f6-b434-7061-8c37-01a6ccb189a8] **MCP server surface (built 2026-12-22 under build
-  discretion)** -- mcp_server/server.py (mcp 2.x, stdio): read side md_list_sections /
-  md_list_bullets / md_get / md_search; mutating side md_insert / md_append / md_edit / md_delete;
-  md_ping. Fail-closed everywhere; multi-line content rejected (position #4, resolved under
-  discretion); mutators refuse missing files and leaf parents. Proposal + rationale: HANDOFF section 9.
-- ^[01a2a0f6-b43c-768a-8f42-10eb9bb4e400] **Work items (awaiting sign-off)** -- marker-shape tuning
-  if readability still suffers after shaping; a batch/append-many verb if the PoC shows the need
-  (HANDOFF 6.5).
+- ^[01a2a0f6-b434-7061-8c37-01a6ccb189a8] **MCP server surface (built 2026-12-22)** --
+  mcp_server/server.py (mcp 2.x, stdio): read side md_list_sections / md_list_bullets / md_get /
+  md_search; mutating side md_insert / md_append / md_edit / md_delete; md_append_tree (whole-tree
+  construction in one atomic call via transient x-refs); md_ping. Fail-closed everywhere; integrity
+  batch per the external review (atomic writes, duplicate-marker/LF/unsupported-block guards,
+  validation ranges). Details: HANDOFF sections 9 + 13.
+- ^[01a2a0f6-b43c-768a-8f42-10eb9bb4e400] **Work items (awaiting sign-off)** -- md_get derived
+  heading ancestry (section_path); general mixed-op batch verb (the tree verb covers construction;
+  no mixed workload yet); e2e workflow test through the MCP client; marker-shape tuning if
+  readability still suffers; Goose-harness schema check for md_append_tree's nested node fields
+  (HANDOFF 13).
+- ^[01a2a112-12b4-7596-a989-273df7a281f4] **External review batch (2026-12-22)** -- an external
+  review's findings were triaged; adopted: atomic writes, duplicate-marker rejection, LF-only
+  enforcement, unsupported-block guard, validation ranges, and the transient x-ref tree verb;
+  deferred items recorded as work items. Ruled by the user: refs are x-prefixed and request-local
+  only -- the uuid remains the sole durable identity. Record: HANDOFF 13.

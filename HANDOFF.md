@@ -252,7 +252,7 @@ the tests self-bootstrap that path.
 
 ---
 
-## 9. MCP server surface — PROPOSED 2026-12-22 (recorded; awaiting sign-off)
+## 9. MCP server surface (implemented 2026-12-22; original proposal below)
 
 Status: surface IMPLEMENTED 2026-12-22 under build discretion ("go ahead and build as you
 see fit, incrementally, one tool at a time"): all eight tools + md_ping are live in
@@ -340,3 +340,30 @@ User ruling, verbatim: "yes, in place is important. Whole project is moot if the
 - **Where reminting lives:** only in the rebuild/bootstrap scripts, which are wipe-and-rebuild by design — confined to PoC scratch (`rebuild_poc.py`, `rebuild_v2.py`) and the one-time `build_agents.py` bootstrap (deprecated for maintenance; kept as provenance).
 - **Maintenance mode:** AGENTS.md (and any living doc) is maintained IN PLACE through the verbs — content changes are `md_edit`/`md_append` on existing uuids, never regeneration. The uuid-stability ruling was itself recorded that way (three in-place bullet edits, marker set verified stable).
 - **Regression guard:** `tests/_uuid_stability_test.py` — edit/append/insert/delete each leave existing uuids intact; fail-closed asserts.
+
+---
+
+## 13. External review batch (2026-12-22)
+
+An external consulting review (remote source review; `uuid_md_review_report.md`) produced findings; the user directed consideration, then prioritized **batched writes** over concurrent-writer concerns. Ruled in this session: the **transient x-ref tree verb** (refs are `x`-prefixed labels, request-local only — never written to the document; the uuid is the sole durable identity, per the inline-marker ruling).
+
+### Adopted (built + tested)
+
+- **Atomic writes** — `_save` = temp file in the same directory + fsync + permission preservation + `os.replace`; a failed/interrupted write never truncates the target (`tests/_atomic_write_test.py`: replace-failure and write-failure simulations, original intact, no litter).
+- **Duplicate-marker rejection** — document-wide uniqueness check before mutation; per-uuid ambiguity check in `_find_with_ancestors` (every lookup path). Addressing requires uniqueness; copy-pasted markers now fail closed with the offenders named.
+- **LF-only enforcement** — `_load` rejects any CR (CRLF or lone) with a diagnostic (HANDOFF 6.1 made fail-closed instead of documented-only).
+- **Unsupported-block guard** — mutation refuses documents containing CodeBlock/FencedCode/Quote/ThematicBreak/HTMLBlock/LinkRefDef (HANDOFF 6.2); the whole-document re-emission can't touch constructs outside the supported subset. Read side is unaffected (reads on such documents still work).
+- **Validation ranges** — heading levels ints 1..6; content single-line AND no marker-shaped `^[uuid]` text, enforced at the CORE layer (not just MCP).
+- **`md_append_tree` / `MarkoDoc.append_tree`** — build a whole element tree in ONE parse/mutate/render/save cycle: `x`-prefixed transient refs, forward refs allowed, sibling order = array order, graft point = root or existing bullet, list-join preserved, returns ref→uuid map; all-or-nothing (9 failure modes verified byte-identical file). `tests/_tree_test.py`.
+
+### Deferred / work items (register: conditional on sign-off)
+
+- **General mixed-op batch verb** (edit/delete + append in one transaction) — the tree verb covers the construction workload; a mixed batch has no workload behind it yet.
+- **Concurrency hash** (verify-on-disk before replace) — user deprioritized multi-writer concerns; cheap to add with the atomic-write machinery if ever wanted.
+- **Path sandbox** (allowed-root restriction) — deployment hardening for a threat model the sole-user local setup doesn't have.
+- **E2E workflow test** (list_sections → list_bullets(section) → get → edit through the MCP client) — the review's test priority #8; not yet written.
+- **Goose harness schema caveat** — `md_append_tree`'s `nodes: list` of dicts is exactly the shape the Qatena TWO-PLACE lesson warns about: the goose harness drops object-valued fields inside array items UNLESS declared in the tool schema. Client-side (mcp SDK) transport is verified; harness-side behavior needs checking when exposed (may need an explicit per-field schema declaration).
+
+### Review items considered and not adopted
+
+- `md_get` derived heading ancestry (`section_path`) — agreed real gap (the docstring over-promises; headings are siblings, not AST parents), but it is a usability addition rather than an integrity fix; sequenced after this batch, shape agreed in discussion (derived section_path vs structural bullet_ancestors).
