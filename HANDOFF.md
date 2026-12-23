@@ -12,6 +12,8 @@ deletions that hand-editing invites.
 
 **Repo layout (organized 2026-12-22):** `src/uuid_md/` = the importable package (`marko_doc.py`,
 `shape.py`, `uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`); `tests/` = the smoke tests;
+`AGENTS.md` = the project orientation document, built through the tool in the shaped format
+(builder: `poc/build_agents.py`);
 `poc/` = `rebuild_poc.py` + `AGENTS_rebuilt.md`; `references/` = the navigation reference scripts;
 `probes/` = investigation scaffolding. File names within each folder are unchanged from the
 original dump; paths in this doc reflect the organized layout.
