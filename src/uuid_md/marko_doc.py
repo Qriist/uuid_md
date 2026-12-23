@@ -27,6 +27,12 @@ Parent model (ruled 2026-12-23): "root", a bullet uuid (nesting), or a
 heading uuid -- section placement over the derived range (the heading plus
 sibling blocks up to the next same-or-higher-level heading). Paragraphs are
 leaves. insert = first/immediate child; append = last child.
+Sibling anchor (ruled 2026-12-23): `sibling` = a uuid -- the parent scopes
+the placement, the sibling positions it in the vertical spread: the new
+element goes directly after the sibling, JOINING the sibling's list when the
+element is a bullet (else a new standalone block starts after the sibling's
+top-level block). Scope mismatch and re-merge adjacency are refused.
+append_tree nodes take the same anchor as a `sibling` field (xref or uuid).
 """
 import io
 import os
@@ -355,11 +361,13 @@ class MarkoDoc:
         return lst, item
 
     # ---- the two core verbs ----
-    def insert(self, parent, element, content, **attrs) -> str:
-        return self._mutate(parent, element, content, position="first", **attrs)
+    def insert(self, parent, element, content, sibling=None, **attrs) -> str:
+        return self._mutate(parent, element, content, position="first",
+                            sibling=sibling, **attrs)
 
-    def append(self, parent, element, content, **attrs) -> str:
-        return self._mutate(parent, element, content, position="last", **attrs)
+    def append(self, parent, element, content, sibling=None, **attrs) -> str:
+        return self._mutate(parent, element, content, position="last",
+                            sibling=sibling, **attrs)
 
     def edit(self, uuid: str, content: str, **attrs):
         """Replace an element's content, keeping its uuid marker.
@@ -440,6 +448,14 @@ class MarkoDoc:
             level   -- heading level (int 1..6)
             parent  -- optional: "root", an existing uuid, or an x-ref of
                        another node in this call (default: this verb's parent)
+            sibling -- optional (HANDOFF 17): an x-ref of an EARLIER node in
+                       this call, or an existing document uuid. The new
+                       element is placed directly after the sibling, using the
+                       join-or-new-block rule (bullet sibling + bullet element
+                       joins that list; else a standalone block after the
+                       sibling's top-level block). The node's parent scopes
+                       the sibling; scope mismatch and re-merge adjacency are
+                       refused.
         Returns {ref: minted uuid}. All-or-nothing: any validation failure
         (bad ref, duplicate ref, unknown ref, cycle, bad content/level/parent)
         writes nothing. Sibling document order follows the nodes array order;
@@ -507,7 +523,12 @@ class MarkoDoc:
                 el = self._build_paragraph(uuid, content)
             else:
                 lst, el = self._build_bullet_list(uuid, content)
-            ref_map[ref] = (el, uuid, element, lst if element == "bullet" else None, nparent)
+            sspec = node.get("sibling")
+            if sspec is not None and (not isinstance(sspec, str) or not sspec):
+                raise ValueError(
+                    f"node {i} ({ref}): sibling must be an x-ref or a uuid string")
+            ref_map[ref] = (el, uuid, element, lst if element == "bullet" else None,
+                            nparent, sspec)
             order.append(ref)
 
         # cycle check on the ref-parent graph
@@ -529,13 +550,58 @@ class MarkoDoc:
                 cur = pk
 
         # pass 2: place in array order (forward refs attach with the parent node)
+        placed = set()  # refs placed so far -- sibling xrefs must be earlier
         for ref in order:
-            el, uuid, element, lst, pspec = ref_map[ref]
+            el, uuid, element, lst, pspec, sspec = ref_map[ref]
+            if sspec is not None:
+                # ---- sibling-anchored placement (HANDOFF 17) ----
+                if sspec.startswith("x"):
+                    if sspec not in ref_map:
+                        raise ValueError(
+                            f"node {ref!r}: sibling ref {sspec!r} not declared")
+                    if sspec not in placed:
+                        raise ValueError(
+                            f"node {ref!r}: sibling xref {sspec!r} must "
+                            f"reference an earlier node in this call")
+                    sib = ref_map[sspec][0]
+                else:
+                    sib = _find_owner(text, doc, sspec)
+                    if sib is None:
+                        raise KeyError(
+                            f"node {ref!r}: sibling uuid not found: {sspec}")
+                # resolve the parent scope node
+                if pspec == "root":
+                    ptype, parent_node = "root", doc
+                elif pspec.startswith("x"):
+                    if pspec not in ref_map:
+                        raise ValueError(
+                            f"node {ref!r}: parent ref {pspec!r} not declared")
+                    parent_node = ref_map[pspec][0]
+                    ptype = parent_node.get_type()
+                else:
+                    parent_node = _find_owner(text, doc, pspec)
+                    if parent_node is None:
+                        raise KeyError(f"parent uuid not found: {pspec}")
+                    ptype = parent_node.get_type()
+                if ptype == "ListItem" and element != "bullet":
+                    raise ValueError(
+                        f"node {ref!r}: headings/paragraphs cannot nest under "
+                        f"a bullet -- with a bullet parent, sibling placement "
+                        f"only joins bullet lists")
+                if element == "bullet":
+                    self._place_sibling(doc, ptype, parent_node, sib,
+                                        element, None, lst, el)
+                else:
+                    self._place_sibling(doc, ptype, parent_node, sib,
+                                        element, el, None, None)
+                placed.add(ref)
+                continue
             if pspec == "root":
                 if element == "bullet":
                     self._place_bullet_root(doc, el, lst, "last")
                 else:
                     self._place(doc, el, "last", is_bullet=False)
+                placed.add(ref)
                 continue
             if pspec.startswith("x"):
                 if pspec not in ref_map:
@@ -551,11 +617,12 @@ class MarkoDoc:
                 raise ValueError(
                     f"node {ref!r}: only bullets can nest under a bullet; got {element}")
             self._place_bullet_under_item(target, el, lst, "last")
+            placed.add(ref)
 
         self._save(self._emit(doc))
         return {ref: ref_map[ref][1] for ref in order}
 
-    def _mutate(self, parent, element, content, position, **attrs) -> str:
+    def _mutate(self, parent, element, content, position, sibling=None, **attrs) -> str:
         if element not in ("heading", "bullet", "paragraph"):
             raise ValueError(f"unknown element type: {element!r}")
         _check_content(content, "content")
@@ -579,7 +646,36 @@ class MarkoDoc:
                 f"parent must be 'root', a bullet (ListItem), or a heading "
                 f"(section); got {ptype} -- paragraphs are leaves")
 
-        if element == "heading":
+        if sibling is not None:
+            # ---- sibling-anchored placement (ruled 2026-12-23, HANDOFF 17) ----
+            # parent scopes (nesting); sibling positions in the vertical
+            # spread: join the sibling's type if it can (bullet after bullet
+            # joins that list, directly after the sibling), else start a new
+            # standalone block directly after the sibling's top-level block.
+            # `position` (first/last) is superseded by the sibling anchor.
+            if not isinstance(sibling, str) or not sibling:
+                raise ValueError("sibling must be a uuid string")
+            sib = _find_owner(text, doc, sibling)
+            if sib is None:
+                raise KeyError(f"sibling uuid not found: {sibling}")
+            if ptype == "ListItem" and element != "bullet":
+                raise ValueError(
+                    "headings/paragraphs cannot nest under a bullet -- with a "
+                    "bullet parent, sibling placement only joins bullet lists")
+            if element == "heading":
+                level = attrs.get("level")
+                if not isinstance(level, int) or not 1 <= level <= 6:
+                    raise ValueError("heading requires an int 'level' in 1..6")
+                new = self._build_heading(uuid, content, level)
+                lst = item = None
+            elif element == "paragraph":
+                new = self._build_paragraph(uuid, content)
+                lst = item = None
+            else:
+                lst, item = self._build_bullet_list(uuid, content)
+                new = None
+            self._place_sibling(root, ptype, node, sib, element, new, lst, item)
+        elif element == "heading":
             level = attrs.get("level")
             if not isinstance(level, int) or not 1 <= level <= 6:
                 raise ValueError("heading requires an int 'level' in 1..6")
@@ -721,6 +817,126 @@ class MarkoDoc:
                 kids.insert(first_i, to_place)
             else:
                 kids.insert(hidx + 1, to_place)  # empty section: after heading
+
+    # ---- sibling-anchored placement (ruled 2026-12-23, HANDOFF 17) ----
+
+    def _root_block_of(self, root, el):
+        """The top-level block (child of root) containing `el`."""
+        def contains(node, target):
+            if node is target:
+                return True
+            return any(contains(c, target) for c in _bchildren(node))
+        for c in root.children:
+            if contains(c, el):
+                return c
+        return None
+
+    def _list_containing_item(self, root, item):
+        """The List node whose children include the ListItem `item`."""
+        def walk(node):
+            for ch in _bchildren(node):
+                if ch.get_type() == "List" and any(c is item for c in ch.children):
+                    return ch
+                r = walk(ch)
+                if r is not None:
+                    return r
+            return None
+        return walk(root)
+
+    def _check_sibling_scope(self, root, ptype, parent_node, sib):
+        """The sibling must resolve within the parent's scope -- ruled:
+        'refuse, doing otherwise means we don't know what's going on in the
+        document'. root = anywhere; heading = inside the section range
+        (the heading itself allowed -> position = section start); bullet =
+        a strict descendant inside the bullet's subtree."""
+        if ptype == "root":
+            return
+        kids = root.children
+        if ptype in ("Heading", "SetextHeading"):
+            hidx = kids.index(parent_node)
+            level = parent_node.level
+            end = len(kids)
+            for i in range(hidx + 1, len(kids)):
+                c = kids[i]
+                if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                        and c.level <= level):
+                    end = i
+                    break
+            sib_block = self._root_block_of(root, sib)
+            if sib_block is None or not any(c is sib_block for c in kids[hidx:end]):
+                raise ValueError(
+                    "sibling is outside the parent section's range -- the "
+                    "parent scopes the placement (HANDOFF 17)")
+            return
+        if ptype == "ListItem":
+            if sib is parent_node:
+                raise ValueError(
+                    "sibling cannot be the parent bullet itself -- pick a "
+                    "bullet inside the parent's subtree")
+            found = [False]
+
+            def walk(el):
+                for ch in _bchildren(el):
+                    if ch is sib:
+                        found[0] = True
+                        return
+                    walk(ch)
+
+            walk(parent_node)
+            if not found[0]:
+                raise ValueError(
+                    "sibling is outside the parent bullet's subtree -- the "
+                    "parent scopes the placement (HANDOFF 17)")
+            return
+
+    def _check_merge_adjacency(self, root, idx):
+        """A freshly placed standalone bullet List adjacent (ignoring
+        BlankLine) to another List would re-merge on re-parse -- markdown
+        treats adjacent same-marker lists as ONE list (a blank line only
+        makes it loose). Refuse: fail closed, write nothing."""
+        kids = root.children
+        if kids[idx].get_type() != "List":
+            return
+        msg = ("standalone bullet would re-merge into the adjacent list on "
+               "re-parse (markdown: adjacent same-marker lists parse as one) "
+               "-- place it elsewhere, or join the list explicitly (sibling = "
+               "one of its items)")
+        i = idx - 1
+        while i >= 0 and kids[i].get_type() == "BlankLine":
+            i -= 1
+        if i >= 0 and kids[i].get_type() == "List":
+            raise ValueError(msg)
+        j = idx + 1
+        while j < len(kids) and kids[j].get_type() == "BlankLine":
+            j += 1
+        if j < len(kids) and kids[j].get_type() == "List":
+            raise ValueError(msg)
+
+    def _place_sibling(self, root, ptype, parent_node, sib, element,
+                       new, lst, item):
+        """Place `element` anchored to `sib`: JOIN the sibling's type if it
+        can -- a bullet sibling with a bullet element joins that list,
+        directly after the sibling -- else start a new standalone block
+        directly after the sibling's top-level block. Scope is checked
+        first; a standalone bullet that would re-merge into an adjacent list
+        is refused."""
+        self._check_sibling_scope(root, ptype, parent_node, sib)
+        kids = root.children
+        if sib.get_type() == "ListItem" and element == "bullet":
+            parent_list = self._list_containing_item(root, sib)
+            if parent_list is None:
+                raise ValueError("could not locate the sibling's list")
+            idx = next(i for i, c in enumerate(parent_list.children) if c is sib)
+            parent_list.children.insert(idx + 1, item)
+            return
+        sib_block = self._root_block_of(root, sib)
+        if sib_block is None or not any(c is sib_block for c in kids):
+            raise ValueError("could not locate the sibling's top-level block")
+        bidx = next(i for i, c in enumerate(kids) if c is sib_block)
+        to_place = lst if element == "bullet" else new
+        kids.insert(bidx + 1, to_place)
+        if element == "bullet":
+            self._check_merge_adjacency(root, bidx + 1)
 
 
 def _find_with_ancestors(text: str, doc, uuid: str):
