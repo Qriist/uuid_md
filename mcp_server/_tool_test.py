@@ -2,6 +2,10 @@ r"""Client-side test harness: call one tool of the uuid_md server.
 
 Usage: python mcp_server/_tool_test.py <tool_name> ["json-args"]
 Exits nonzero on a tool error result.
+
+Launch mode (env): default = the repo compatibility launcher
+(mcp_server/server.py, works from a bare checkout); UUID_MD_LAUNCH=module =
+`python -m uuid_md.mcp_server` (requires the package installed).
 """
 import asyncio
 import json
@@ -10,11 +14,16 @@ import sys
 
 import mcp
 
-SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER = os.path.join(HERE, "server.py")
 
 
 async def main(tool, args):
-    params = mcp.StdioServerParameters(command=sys.executable, args=[SERVER])
+    if os.environ.get("UUID_MD_LAUNCH") == "module":
+        cmd = [sys.executable, "-m", "uuid_md.mcp_server"]
+    else:
+        cmd = [sys.executable, SERVER]
+    params = mcp.StdioServerParameters(command=cmd[0], args=cmd[1:])
     async with mcp.Client(params) as client:
         res = await client.call_tool(tool, args)
         text = "".join(getattr(c, "text", "") for c in res.content)

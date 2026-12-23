@@ -367,3 +367,16 @@ An external consulting review (remote source review; `uuid_md_review_report.md`)
 ### Review items considered and not adopted
 
 - `md_get` derived heading ancestry (`section_path`) — agreed real gap (the docstring over-promises; headings are siblings, not AST parents), but it is a usability addition rather than an integrity fix; sequenced after this batch, shape agreed in discussion (derived section_path vs structural bullet_ancestors).
+
+---
+
+## 14. Packaging (2026-12-23)
+
+An external packaging report (remote; `uuid_md_packaging_implementation_report.md`) proposed making the project pip-installable from GitHub so Goose launches by module name instead of a hardcoded checkout path. User adopted it, dropping the clean-venv verification step (install/test directly in the Anaconda env Goose uses).
+
+- **Distribution**: `uuid-md` (pip) / `uuid_md` (import); `pyproject.toml` (setuptools, src layout, version 0.1.0 static, `requires-python >=3.11`, deps `marko>=2.2.6,<3` + `mcp>=2,<3`); console script `uuid-md-mcp`. Wheel verified: five package modules + entry points, no repo-only material (tests/poc/probes/references/mcp_server harness excluded).
+- **Server moved into the package**: `mcp_server/server.py` → `src/uuid_md/mcp_server.py` (git mv; content preserved except: sys.path bootstrap removed, `main()` entry point added, docstring updated). Production launch: `python -m uuid_md.mcp_server`. The repo-local `mcp_server/server.py` is now a compatibility launcher (bootstrap lives ONLY there) so the checkout's `_tool_test.py` keeps working without an install; `_tool_test.py` gained a `UUID_MD_LAUNCH=module` mode.
+- **Verified**: wheel build + content inspection; install into the Anaconda env (deps already satisfied; `pip check` warnings are pre-existing env conflicts unrelated to this package); import from site-packages; process-level stdio tests in BOTH modes (ping + read + mutation against a disposable file); core suite 7/7 green.
+- **Deployment consequence**: after code changes, the installed copy must be refreshed (`pip install --upgrade .` locally, or `pip install --upgrade git+...` for the GitHub form) — Goose's `-m` launch uses site-packages, not the checkout. The user's Goose config swap (path → `-m uuid_md.mcp_server`) is their external step.
+- **Deferred (work items)**: PyPI publication (needs license choice + release decision — explicitly not invented); tag/commit pinning for reproducible `git+` installs once a release point exists.
+- **Scope guardrails honored**: no tool-surface/semantics changes, no core logic changes, no repo paths in package metadata.

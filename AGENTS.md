@@ -31,9 +31,10 @@ lives in HANDOFF.md.
   verified); local stdlib-only uuid7.py (swappable for any UUIDv7 source).
 
 ## ^[01a2a0f6-b36e-7386-b357-437ef59c8bd1] Layout
-- ^[01a2a0f6-b373-79ad-a099-44cc627cf7ac] src/uuid_md/ -- the package: marko_doc.py (core tool),
-  shape.py (emission shaping), uuid7.py (UUIDv7 source). Import with src/ on sys.path: from uuid_md
-  import MarkoDoc.
+- ^[01a2a0f6-b373-79ad-a099-44cc627cf7ac] src/uuid_md/ -- the package (distribution "uuid-md",
+  pyproject.toml at the root): marko_doc.py (core tool), shape.py (emission shaping), mcp_server.py
+  (the packaged MCP server module), uuid7.py (UUIDv7 source). Install: pip install git+...; launch
+  the server: python -m uuid_md.mcp_server (HANDOFF 14).
 - ^[01a2a0f6-b378-7603-89b3-ebda287a6d2a] tests/ -- smoke tests, runnable from the repo root
   (python tests\_mkdoc_test.py and companions); each creates and cleans its own temp file.
 - ^[01a2a0f6-b37e-7e6c-8520-f1e1ef390031] poc/ -- rebuild proof-of-concepts: rebuild_poc.py (v1,
@@ -110,12 +111,13 @@ lives in HANDOFF.md.
 - ^[01a2a0f6-b42b-728e-9597-ce02f9b7b26d] **Known edges** -- LF-assumed position resolution;
   heading/bullet/paragraph element coverage only (no code blocks, blockquotes, tables); root/bullet
   parents only; single-line content contract; whole-file re-parse per call (O(n^2) at scale).
-- ^[01a2a0f6-b434-7061-8c37-01a6ccb189a8] **MCP server surface (built 2026-12-22)** --
-  mcp_server/server.py (mcp 2.x, stdio): read side md_list_sections / md_list_bullets / md_get /
-  md_search; mutating side md_insert / md_append / md_edit / md_delete; md_append_tree (whole-tree
-  construction in one atomic call via transient x-refs); md_ping. Fail-closed everywhere; integrity
-  batch per the external review (atomic writes, duplicate-marker/LF/unsupported-block guards,
-  validation ranges). Details: HANDOFF sections 9 + 13.
+- ^[01a2a0f6-b434-7061-8c37-01a6ccb189a8] **MCP server surface (built 2026-12-22, packaged
+  2026-12-23)** -- src/uuid_md/mcp_server.py (mcp 2.x, stdio; production launch: python -m
+  uuid_md.mcp_server; repo-compat launcher: mcp_server/server.py): read side md_list_sections /
+  md_list_bullets / md_get / md_search; mutating side md_insert / md_append / md_edit / md_delete;
+  md_append_tree (whole-tree construction in one atomic call via transient x-refs); md_ping.
+  Fail-closed everywhere; integrity batch per the external review (HANDOFF 13). Details: HANDOFF
+  sections 9 + 14.
 - ^[01a2a0f6-b43c-768a-8f42-10eb9bb4e400] **Work items (awaiting sign-off)** -- md_get derived
   heading ancestry (section_path); general mixed-op batch verb (the tree verb covers construction;
   no mixed workload yet); e2e workflow test through the MCP client; marker-shape tuning if
