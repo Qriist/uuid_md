@@ -467,3 +467,63 @@ shaped fixed point. NOTE: the test's content locators search MARKER-STRIPPED
 text (`content_of`) -- searching raw text for short patterns like "a5" is
 non-deterministic because a uuid's hex can contain the pattern (this bit the
 first version of the test; the placement was always correct).
+
+---
+
+## 17. Sibling anchor (ruled 2026-12-23)
+
+Trigger: the side session's report (REPORT_section_append_merge.md) -- section
+append merges a pointer bullet into a trailing list when the caller wanted a
+standalone block; no positional control beyond section end/start. The design
+evolved in discussion into the user's "double anchor" proposal, then was
+pinned down by ruling.
+
+**The model (user's words, condensed):** "the parent is there to determine
+nesting, the sibling is there to show where in the vertical spread of
+elements. That said, it should either join in the referenced sibling's type if
+it can or start a new 'block' directly after if it can't."
+
+- **`sibling` parameter** on `md_insert` / `md_append` (uuid) and as a node
+  field on `md_append_tree` (xref of an EARLIER node in the call, or an
+  existing uuid). When set, it SUPERSEDES the insert/append position
+  distinction: the new element goes DIRECTLY AFTER the sibling.
+- **Join-or-new-block rule**: a bullet sibling + bullet element JOINS that
+  list (next item after the sibling); otherwise a new STANDALONE block starts
+  after the sibling's top-level block. (Terminology settled in discussion:
+  paragraphs, lists, and headings are block-level siblings in a section's
+  vertical spread; bullets are item-level siblings within a list.)
+- **Scope refusal (ruled)**: the sibling must resolve within the parent's
+  scope -- root = anywhere; section heading = inside the section range (the
+  heading itself allowed -> section start); bullet = a strict descendant in
+  the bullet's subtree. User ruling: "refuse, doing otherwise means we don't
+  know what's going on in the document." Sibling = the parent bullet itself
+  is refused; headings/paragraphs under a bullet parent stay refused.
+- **Merge refusal (ruled)**: a standalone bullet placed adjacent (ignoring
+  blank lines) to another same-marker list would RE-MERGE on re-parse -- a
+  property of markdown itself, not of our serialization (adjacent same-marker
+  lists are ONE list; a blank line only makes it loose). The tool refuses
+  such a placement with a diagnostic naming the adjacency, writing nothing.
+  The report's implementation caution is confirmed: standalone-ness survives
+  only when a non-list block intervenes or the element joins a list.
+- **Tree xref siblings**: an xref sibling must reference an EARLIER node in
+  the call (forward xref siblings refused); uuid siblings resolve against the
+  existing document. User: "we may be inserting new elements in a random
+  place and we want the same finegrained control."
+- **Implementation**: `_mutate` sibling branch + `_place_sibling` /
+  `_check_sibling_scope` / `_check_merge_adjacency` / `_root_block_of` /
+  `_list_containing_item` in marko_doc.py; `append_tree` pass-2 sibling
+  resolution (`placed` set enforces ordering). MCP docstrings carry the
+  semantics.
+- **Tests:** `tests/_sibling_test.py` -- join (top-level + nested + bullet-
+  parent scope), the report's validation case (pointer bullet standalone
+  between intro paragraph and sub-heading list, round-trip verified), merge
+  refusal, all scope refusals, position supersession, new-block-after-list
+  (heading element), paragraph-after-paragraph distinctness, section-start
+  via sibling=parent-heading, tree xref/uuid siblings, forward-xref refusal,
+  stability + fixed point. Suite 10/10.
+- **Known pre-existing edge (surfaced, NOT fixed -- needs a ruling):**
+  `_place_bullet_root` with position "first" on a document whose FIRST block
+  is a List but whose TRAILING block is not (e.g. [List, Para]) inserts the
+  new List at index 0 -- adjacent to the existing List -> re-merge on
+  re-parse. Pre-dates the sibling work; the sibling path is unaffected (it
+  never creates root-first adjacency). Work item.

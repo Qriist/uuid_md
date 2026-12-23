@@ -390,7 +390,7 @@ def _validate_parent(path: str, parent) -> None:
 @server.tool()
 @wrap_errors
 def md_append(path: str, parent: str, element: str, content: str,
-              level: Optional[int] = None) -> str:
+              level: Optional[int] = None, sibling: Optional[str] = None) -> str:
     """Append a new element as the LAST child of `parent`; returns the minted uuid.
 
     path: absolute path to an existing markdown file.
@@ -403,33 +403,48 @@ def md_append(path: str, parent: str, element: str, content: str,
     content: single-line clean text; the ^[uuid] marker is added automatically.
     Consecutive top-level bullets join one list (list-join). Headings and
     paragraphs cannot nest under a bullet (use root or a section parent).
+    sibling: optional uuid -- POSITION ANCHOR (ruled 2026-12-23, HANDOFF 17):
+      the parent scopes the placement, the sibling positions it in the
+      vertical spread. The new element is placed DIRECTLY AFTER the sibling:
+      a bullet sibling with a bullet element JOINS that list (next item after
+      the sibling); otherwise a new standalone block starts after the
+      sibling's top-level block. The sibling must resolve within the parent's
+      scope (root = anywhere; section heading = inside the section; bullet =
+      inside the bullet's subtree) -- mismatch is refused. The
+      insert/append position distinction is superseded by the anchor. A
+      standalone bullet that would re-merge into an adjacent list is refused.
     """
     _check_content(content)
     _require_file(path)
     _validate_parent(path, parent)
     doc = MarkoDoc(path)
     attrs = {} if level is None else {"level": level}
-    return doc.append(parent, element, content, **attrs)
+    return doc.append(parent, element, content, sibling=sibling, **attrs)
 
 
 @server.tool()
 @wrap_errors
 def md_insert(path: str, parent: str, element: str, content: str,
-              level: Optional[int] = None) -> str:
+              level: Optional[int] = None, sibling: Optional[str] = None) -> str:
     """Insert a new element as the FIRST / immediate child of `parent`; returns
-    the minted uuid. Same contract as md_append (path/parent/element/content/level).
+    the minted uuid. Same contract as md_append (path/parent/element/content/
+    level/sibling).
 
     parent semantics (ruled 2026-12-23): "root", a bullet uuid (nesting), or a
     heading uuid -- section placement: the new element goes at the BEGINNING of
     that heading's section (right after the heading; a bullet joins the
     section's leading list at position 0).
+
+    sibling (ruled 2026-12-23, HANDOFF 17): same anchor semantics as
+    md_append -- when set, it SUPERSEDES the first/last position: the element
+    is placed directly after the sibling (join-or-new-block rule).
     """
     _check_content(content)
     _require_file(path)
     _validate_parent(path, parent)
     doc = MarkoDoc(path)
     attrs = {} if level is None else {"level": level}
-    return doc.insert(parent, element, content, **attrs)
+    return doc.insert(parent, element, content, sibling=sibling, **attrs)
 
 
 @server.tool()
@@ -473,6 +488,12 @@ def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
       parent  -- optional: "root", an existing uuid, or an x-ref of another
                  node in this call (defaults to this tool's parent param);
                  forward refs allowed; sibling order follows the array order
+      sibling -- optional (HANDOFF 17): an x-ref of an EARLIER node in this
+                 call, or an existing document uuid. The node is placed
+                 directly after the sibling: bullet sibling + bullet element
+                 joins that list; else a standalone block after the sibling's
+                 top-level block. The node's parent scopes the sibling; scope
+                 mismatch and re-merge adjacency are refused.
     parent: graft point -- "root" or an existing bullet uuid.
 
     All-or-nothing: any validation failure (bad/duplicate/unknown ref, cycle,
