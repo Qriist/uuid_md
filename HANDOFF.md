@@ -1,0 +1,280 @@
+# uuid_md — HANDOFF
+
+**Scope:** the marko-based markdown addressing bridge built 2026-12-22. This document is
+self-contained — a fresh session can build a basic MCP server from it without any other
+project context. The only outside dependency is `uuid7.py`, copied in from Qatena
+(standard UUIDv7; swappable for any UUIDv7 source).
+
+**Project goal (one line):** reliable bullet-level addressing + editing of *linear* markdown
+files (the kind that live in a repo, e.g. an agent orientation doc), so an AI agent can add /
+modify / delete individual bullets without the fragile exact-text edits and over-scope
+deletions that hand-editing invites.
+
+**Repo layout (organized 2026-12-22):** `src/uuid_md/` = the importable package (`marko_doc.py`,
+`uuid7.py`, `__init__.py` re-exports `MarkoDoc` + `MARK_RE`); `tests/` = the smoke tests;
+`poc/` = `rebuild_poc.py` + `AGENTS_rebuilt.md`; `references/` = the navigation reference scripts;
+`probes/` = investigation scaffolding. File names within each folder are unchanged from the
+original dump; paths in this doc reflect the organized layout.
+
+---
+
+## 1. Why this exists / the problem it solves
+
+An agent maintaining a long linear markdown file by hand hits two recurring failure modes:
+
+1. **Exact-text fragility** — find-and-replace editing requires reproducing the target text
+   byte-exact; em-dashes, hard-wraps, and whitespace are constant failure points.
+2. **Over-scope deletion** — a delete that "removes this bullet" can reach wider than
+   intended and destroy unpresented neighbors.
+
+The chosen solution: parse the file into a tree where **every element is addressable**, and
+expose four scoped verbs (insert / append / edit / delete) that operate on exactly one element.
+Addressing is by an embedded `^[uuid]` marker per element, so no exact-text matching and no
+delete can touch anything but the addressed element.
+
+**Why marko** (alternatives were evaluated and rejected):
+- It is a proven Python markdown parser (`pip install marko`, v2.2.6 verified) that *also*
+  ships a Markdown writer (`MarkdownRenderer`, AST → markdown). So marko does both halves —
+  the hard parsing and the serialization — and the glue is thin + auditable.
+- It keeps files as **plain linear markdown** (no embedded-database/app requirement, no
+  outliner paradigm shift). Rejected alternatives: Blockmark (marker tool, no add/delete,
+  a Windows path bug), Logseq/mcp-logseq (best addressing model but requires running Logseq
+  + outliner graph, wrong shape for linear repo files), various MCP markdown editors
+  (paragraph-level or section-level addressing only — none reached the bullet/listItem level).
+- marko's block model gives **listItem as a first-class node** with a source span — that is
+  the bullet-level addressability this whole effort hinges on.
+
+---
+
+## 2. What was built (and proven)
+
+### The tool — `marko_doc.py` (`MarkoDoc` class)
+Model: **marko parses (markdown → AST) → the tool mutates the AST → `MarkdownRenderer`
+serializes back (AST → markdown).** Each mutation re-reads, re-parses, mutates, re-renders,
+and re-writes the whole file (the "on disk per call" model).
+
+Four verbs, all addressed by an internal `^[uuid]` marker:
+
+| verb | signature | behavior |
+|---|---|---|
+| `insert` | `(parent, element, content, **attrs)` | add child as the **first / immediate** child |
+| `append` | `(parent, element, content, **attrs)` | add child at the **end** |
+| `edit`   | `(uuid, content, **attrs)` | replace content, **uuid kept**; for a bullet, replaces only its OWN text (nested sub-bullets survive) |
+| `delete` | `(uuid)` | remove element; a bullet delete removes its **whole subtree**; cleans up a List left empty |
+
+- `parent` = a uuid string, or the literal `"root"` for the document root.
+- `element` = `"heading"` (requires `level` attr), `"bullet"`, or `"paragraph"`.
+- `content` = clean text (no marker; the marker is internal to the addressing layer).
+- Consecutive top-level bullets appended to root **join one list** (list-join logic).
+- `insert`/`append` return the minted uuid; `delete` returns the deleted element's clean content.
+- `find_by_uuid(uuid)` resolves a uuid to its element node (used internally; exposed).
+
+### The proof-of-concept — `rebuild_poc.py` → `AGENTS_rebuilt.md`
+Rebuilt a real ~570-line orientation file (AGENTS.md, read-only) into a new file using
+**one `append()` call per element** — 97 calls (11 headings, 4 paragraphs, 82 bullets).
+
+**Semantic parity was verified five independent ways:**
+- element sequence exact match (97 == 97: type / level / depth / content)
+- bullet depth distribution identical: `{0: 52, 1: 29, 2: 1}`
+- 97 unique markers, all resolve to nodes (sampled 5/5)
+- edge cases round-trip clean: a `` `.qatena\` `` backslash code-span (no escaping), a
+  depth-2 nested bullet
+- render is **idempotent** — the rebuilt file is a render fixed-point (re-parse → re-render is
+  byte-identical), so future edits converge rather than drift
+
+### edit/delete validated on the real file (`_ed_real_test.py`)
+On a throwaway copy of the 97-element rebuilt doc: editing the "Design kernels" bullet
+(depth 0, **29 nested children**) preserved all 29 nested children; deleting a depth-1 leaf
+removed exactly one bullet (82 → 81) with parent + siblings intact.
+
+---
+
+## 3. marko behaviors discovered (verified — don't re-derive these)
+
+These were established empirically during the build (see `probes/`):
+
+1. **API shape.** `marko.parse(text) -> Document`; block nodes via `doc.children`. Each node
+   has `.get_type()` (`"Heading"`, `"List"`, `"ListItem"`, `"Paragraph"`, `"BlankLine"`, ...),
+   `.children`, and `.source_span`.
+2. **`source_span`** = `(start, end)` indices into the **normalized** source (line terminators
+   collapsed to `\n`). For an LF file, buffer == original, so spans map directly. (See the LF
+   limitation in §6.)
+3. **Block vs inline.** Distinguish with `isinstance(node, marko.block.BlockElement)`. Inline
+   children (`RawText`, `StrongEmphasis`, `CodeSpan`, ...) also have `.children` — filter to
+   `BlockElement` when walking structure.
+4. **List/ListItem structure.** `List.children` = list of `ListItem`. `ListItem.children` =
+   `[Paragraph, (optional nested List)]`. A bullet's *own text* is its `Paragraph` child; its
+   *sub-bullets* live in a nested `List` child. `List` also carries `.bullet`, `.ordered`,
+   `.tight` attrs.
+5. **`MarkdownRenderer` reflows but is faithful + idempotent.** Rendering strips the leading
+   indent of hard-wrapped continuation lines (so a hard-wrapped bullet becomes single-line) and
+   emits compact markdown (no blank lines between blocks). Despite that, re-parse preserves the
+   full structure (97 == 97 elements) and render is a fixed-point. Net: output is *semantically*
+   faithful and stable, *visually* normalized.
+6. **Escaping is contextual, not general.** `MarkdownRenderer.render_literal` prepends `\` only
+   to `Literal` nodes, and a `Literal` is only created for a **pre-existing** `\`+punctuation
+   escape sequence in the source. Fresh content with no backslashes renders clean. Building each
+   element from a fresh fragment (`marko.parse("- ^[uuid] content")`) therefore avoids escapes
+   entirely — this is why the rebuild produced zero escape artifacts even though a whole-document
+   re-render of some content introduced a few.
+7. **The `^[uuid]` marker is tolerated inline.** `^[...]` parses as literal text and survives
+   parse → render for bullets, headings, and paragraphs alike (verified). It does not break
+   block parsing as long as it sits *after* the block syntax marker (position A, §4).
+8. **`marko.parse` is deterministic** — identical input → identical spans every time.
+9. **Deps.** `marko` is pip-installable, core has no required extras. `MarkdownRenderer` needs
+   no extras. (The optional `toc` extension wants `python-slugify`; not needed here.)
+
+---
+
+## 4. Design decisions (user-ruled — preserve these)
+
+- **Marker = position A:** prepended to the element's *content*, i.e. after the block syntax:
+  - bullet: `- ^[uuid] content`
+  - heading: `## ^[uuid] Goal`
+  - paragraph: `^[uuid] text` (paragraphs have no syntax marker, so marker is at line start)
+  - Rationale: a marker *before* the syntax (`^[uuid] - text`) breaks block parsing (the line no
+    longer starts with `-`). There is a space between marker and content.
+- **Markers are internal** to the addressing layer. Callers pass/receive clean content; the
+  marker is embedded on write and stripped on read/compare. (parity strips markers before diffing)
+- **`element` = type**, with extra params as needed (heading `level`).
+- **List-join:** consecutive top-level bullets append-to-root join a single list.
+- **Parents:** `root` and `bullet` (ListItem) are the native parent types. Headings/paragraphs
+  are leaves (not parents). "section"/"group" are *derived* concepts (a heading + the sibling run
+  until the next same-or-higher-level heading), not native nodes — the rebuild used `root` for
+  top-level and the parent bullet's uuid for nesting. User: structure preservation is what matters,
+  not the names.
+- **insert = first/immediate child; append = last child.**
+- **delete scope:** a bullet delete removes its whole subtree (outliner convention); an emptied
+  List is removed too.
+- **The 80-char hard-wrap was a safeguard against bad hand edits, NOT a hard requirement.** marko's
+  normalization (single-line bullets, compact, no blank lines) is acceptable.
+
+---
+
+## 5. Navigation logic (the MCP's read side will need this)
+
+The four verbs mutate, but to use them an agent must first *find* targets (a parent uuid, an
+element uuid). That navigation logic already exists in the repo as references:
+
+- **`references/_marko_walk.py`** — `heading_sections(doc)` yields each heading with its section body
+  (nodes until the next same-or-higher-level heading); `bullets_in(body)` yields a flattened
+  `(depth, ListItem)` list in document order, recursing into nested lists. This is the
+  "update a bullet off a TOC" navigation path.
+- **`references/_marko_tree.py`** — renders the block-level tree (Document → blocks → nested lists) with
+  each node's type + source_span; includes the depth-distribution / determinism / completeness
+  checks used to validate the tree.
+- **`marko_doc._find_with_ancestors(text, doc, uuid)`** — resolves a uuid to `(element_node,
+  ancestors)`, so the caller knows the element and its parent chain. (`_find_owner` returns just
+  the node.) Note: it locates the marker position in the raw text and matches it against node
+  `source_span`s — see the LF limitation.
+
+A basic MCP server should expose a **navigation/read surface** alongside the verbs, e.g.:
+- `list_sections(path)` → heading tree (level + text)
+- `list_bullets(path, section?)` → bullets with their uuids + depth (+ content preview)
+- `get_element(path, uuid)` → that element's clean content
+- (optionally) `search(path, query)` → matching elements with uuids
+
+Without discovery the verbs aren't usable (you can't address a target you can't find).
+
+---
+
+## 6. Limitations / known edges (design around these)
+
+1. **LF-assumed.** Position resolution (`_find_with_ancestors`) finds the marker in the raw text
+   and compares against `source_span`s, which are in *normalized* (LF) coordinates. For an LF
+   file these align. For a **CRLF** file they would not — the marker position would need
+   normalized-coordinate mapping before comparison. All files used here are LF. *If CRLF support
+   is wanted, normalize the text for position search (mirror marko's `_preprocess_text`:
+   `\r\n`/`\r` → `\n`).*
+2. **Element types covered:** heading / bullet / paragraph only. The rebuild encountered nothing
+   else. Code blocks, blockquotes, tables, and thematic breaks are **not** handled — extending
+   means adding a builder + placement branch per type.
+3. **Parent types:** `root` and `bullet` only. Passing a heading/paragraph uuid as a parent is
+   not supported (they're leaves). Section/group parents would require modeling the derived
+   section ranges.
+4. **Content should be clean and single-line.** The builders parse a one-line fragment
+   (`- ^[uuid] {content}`); multi-line content could parse as multiple blocks. The rebuild
+   normalized extracted content to single-line (whitespace collapsed).
+5. **Performance:** every verb re-reads / re-parses / re-renders / re-writes the whole file —
+   fine at this size, but O(n²) for many calls on a very large doc. (A batch/append-many verb or
+   an in-memory document handle would address this if it matters.)
+6. **Marker overhead at scale:** ~38 chars per bullet. At development-mode scale (thousands of
+   bullets) that's real size + reading noise. Resolution worth considering: a **marked source**
+   (what the tool edits) + a **clean projection** (markers stripped, rendered for reading).
+   Note this source→projection split is the same shape as the Qatena autoexport direction — but
+   the MCP can be built without deciding that yet.
+7. **Idempotent-but-normalized:** because `MarkdownRenderer` reflows, the first write to a
+   hard-wrapped file normalizes its formatting (single-line bullets, compact, no blank lines).
+   Subsequent writes are stable (fixed-point).
+
+---
+
+## 7. File manifest (what's in this folder + provenance)
+
+| file | role | runs in uuid_md? |
+|---|---|---|
+| `README.md` | project starter + layout/run summary | — |
+| `HANDOFF.md` | this document | — |
+| `src/uuid_md/marko_doc.py` | **the core tool** (`MarkoDoc`: insert/append/edit/delete + addressing). Copied from Qatena scratch; import adapted for the package (relative `uuid7` import) | yes |
+| `src/uuid_md/uuid7.py` | UUIDv7 source (stdlib-only). Copied from Qatena `qatena/uuid7.py` (read-only origin). **Swap for any UUIDv7 if preferred** | (module) |
+| `src/uuid_md/__init__.py` | package init; re-exports `MarkoDoc` + `MARK_RE` | (module) |
+| `poc/rebuild_poc.py` | rebuild driver + parity check (usage example). Source doc path is now a **CLI argument** (`python poc\rebuild_poc.py <source.md>`) — the handoff-era default path no longer exists | needs arg |
+| `tests/_mkdoc_test.py` | insert/append smoke test (list-join, nesting, idempotence) | yes |
+| `tests/_mkdoc_ed_test.py` | edit/delete smoke test (nested-preserve, subtree-delete, empty-list cleanup) | yes |
+| `tests/_ed_real_test.py` | edit/delete on the real 97-element doc (reads `poc/AGENTS_rebuilt.md`) | yes |
+| `references/_marko_walk.py` | **navigation reference** (`heading_sections`, `bullets_in`). Reads `AGENTS.md` from cwd — adapt path | needs path adapt |
+| `references/_marko_tree.py` | **navigation reference** (tree render + structure checks). Reads `AGENTS.md` from cwd — adapt path | needs path adapt |
+| `poc/AGENTS_rebuilt.md` | PoC output — a real doc rebuilt through the tool; **sample of the marked format** + parity evidence (97 elements, markers embedded) | (data) |
+| `probes/` | investigation scaffolding behind §3 (marker tolerance, escaping, tree structure, parity). Findings are captured in this doc; these are the runnable evidence | reference only |
+
+---
+
+## 8. Dependencies & how to run
+
+- **Python 3** (verified on an Anaconda install).
+- **marko** — `pip install marko` (v2.2.6 verified). No extras needed for `MarkdownRenderer`.
+- **uuid7.py** — local, stdlib-only (`secrets`, `time`).
+
+Smoke tests (each creates + cleans its own temp file in `tests/`; runnable from the repo root):
+```
+python tests\_mkdoc_test.py       # insert/append
+python tests\_mkdoc_ed_test.py    # edit/delete
+python tests\_ed_real_test.py     # edit/delete on the real rebuilt doc
+```
+All three passed at handoff time and again after the 2026-12-22 reorganization.
+The package is importable via `src/` on `sys.path` (`from uuid_md import MarkoDoc`);
+the tests self-bootstrap that path.
+
+---
+
+## 9. Suggested MCP shape (for the side session to hone)
+
+The `MarkoDoc` class takes a path in its constructor and re-reads per call — that fits
+stateless MCP tools well (instantiate `MarkoDoc(path)` per tool call, or refactor to
+path-per-method). Candidate tool surface:
+
+**Mutating verbs** (mirror `MarkoDoc`):
+- `md_insert(path, parent, element, content, level=None)` → uuid
+- `md_append(path, parent, element, content, level=None)` → uuid
+- `md_edit(path, uuid, content, level=None)` → new content
+- `md_delete(path, uuid)` → deleted content
+
+**Navigation / read** (build from `_marko_walk.py` + `_find_with_ancestors`):
+- `md_list_sections(path)` → heading tree
+- `md_list_bullets(path, section=None)` → uuid + depth + preview per bullet
+- `md_get(path, uuid)` → clean content
+- `md_search(path, query)` → matching elements + uuids (optional)
+
+Design notes to carry over: keep markers internal (tools take/return clean content); preserve
+position-A markers and list-join; return uuids so callers can chain insert→edit; surface the
+single-line-content and LF assumptions in tool docs.
+
+---
+
+## 10. Relationship to Qatena (orientation only — not needed to build)
+
+This is a **provisional bridge** for bullet-level markdown editing. The eventual owner of these
+documents is intended to be Qatena (a SQLite note store with autoexport that renders files as
+projections of stored state). The marked-source / clean-projection idea in §6.6 is the same
+shape as that direction. Nothing in this handoff depends on Qatena except the copied `uuid7.py`;
+the MCP server can be built and run standalone.
