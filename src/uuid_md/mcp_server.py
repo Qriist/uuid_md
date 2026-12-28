@@ -485,16 +485,20 @@ def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
       element -- "heading" (requires int level 1-6), "bullet", or "paragraph"
       content -- single-line clean text (no marker-shaped text)
       level   -- heading level (int 1-6, for headings)
-      parent  -- optional: "root", an existing uuid, or an x-ref of another
-                 node in this call (defaults to this tool's parent param);
-                 forward refs allowed; sibling order follows the array order
+      parent  -- optional: "root", an existing uuid (bullet = nesting,
+                 heading = section placement: nodes land at the END of the
+                 section, bullets join its trailing list), or an x-ref of
+                 another node in this call (defaults to this tool's parent
+                 param); forward refs allowed; sibling order follows the
+                 array order
       sibling -- optional (HANDOFF 17): an x-ref of an EARLIER node in this
                  call, or an existing document uuid. The node is placed
                  directly after the sibling: bullet sibling + bullet element
                  joins that list; else a standalone block after the sibling's
                  top-level block. The node's parent scopes the sibling; scope
                  mismatch and re-merge adjacency are refused.
-    parent: graft point -- "root" or an existing bullet uuid.
+    parent: graft point -- "root", an existing bullet uuid, or an existing
+    heading uuid (section placement).
 
     All-or-nothing: any validation failure (bad/duplicate/unknown ref, cycle,
     bad content or level or parent) writes nothing. Returns a JSON map of

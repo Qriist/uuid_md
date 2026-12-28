@@ -533,15 +533,18 @@ class MarkoDoc:
     def _append_tree_impl(self, parent, nodes) -> dict:
         """Build a whole element tree in ONE parse/mutate/render/save cycle.
 
-        parent: graft point -- "root" or an existing bullet (ListItem) uuid.
+        parent: graft point -- "root", an existing bullet (ListItem) uuid, or
+        an existing heading uuid (section placement, mirroring insert/append:
+        nodes land at the END of the section; bullets join its trailing list).
         nodes: list of dicts, each:
             ref     -- REQUIRED, x-prefixed transient label (e.g. "xNew Tree");
                        request-local, never written to the document
             element -- "heading" (requires int level 1..6), "bullet", "paragraph"
             content -- single-line clean text, no marker-shaped text
             level   -- heading level (int 1..6)
-            parent  -- optional: "root", an existing uuid, or an x-ref of
-                       another node in this call (default: this verb's parent)
+            parent  -- optional: "root", an existing uuid (bullet = nesting,
+                       heading = section placement), or an x-ref of another
+                       node in this call (default: this verb's parent)
             sibling -- optional (HANDOFF 17): an x-ref of an EARLIER node in
                        this call, or an existing document uuid. The new
                        element is placed directly after the sibling, using the
@@ -564,12 +567,16 @@ class MarkoDoc:
             pass
         else:
             if not isinstance(parent, str) or not parent:
-                raise ValueError("tree parent must be 'root' or an existing bullet uuid")
+                raise ValueError(
+                    "tree parent must be 'root', an existing bullet uuid, or "
+                    "an existing heading uuid (section placement)")
             graft = _find_owner(text, doc, parent)
             if graft is None:
                 raise KeyError(f"tree parent uuid not found: {parent}")
-            if graft.get_type() != "ListItem":
-                raise ValueError("tree parent must be 'root' or an existing bullet (ListItem)")
+            if graft.get_type() not in ("ListItem", "Heading", "SetextHeading"):
+                raise ValueError(
+                    "tree parent must be 'root', an existing bullet "
+                    "(ListItem), or a heading (section); paragraphs are leaves")
 
         # pass 1: validate schemas, mint uuids, build nodes
         ref_map = {}   # ref -> (el, uuid, element, lst)
@@ -705,12 +712,27 @@ class MarkoDoc:
                 target = _find_owner(text, doc, pspec)
                 if target is None:
                     raise KeyError(f"parent uuid not found: {pspec}")
-            if target.get_type() != "ListItem":
-                raise ValueError(f"parent {pspec!r} is not a bullet (ListItem)")
-            if element != "bullet":
+            ttype = target.get_type()
+            if ttype == "ListItem":
+                if element != "bullet":
+                    raise ValueError(
+                        f"node {ref!r}: only bullets can nest under a bullet; got {element}")
+                self._place_bullet_under_item(target, el, lst, "last")
+            elif ttype in ("Heading", "SetextHeading"):
+                # Section placement (2026-12-28 issue 4): a heading parent
+                # means placement over the derived section range, mirroring
+                # _mutate's heading branch -- append semantics = end of
+                # section (a bullet joins the section's trailing list;
+                # anything else lands after the section's last block).
+                if element == "bullet":
+                    self._place_in_section(doc, target, None, "last",
+                                           is_bullet=True, lst=lst, item=el)
+                else:
+                    self._place_in_section(doc, target, el, "last")
+            else:
                 raise ValueError(
-                    f"node {ref!r}: only bullets can nest under a bullet; got {element}")
-            self._place_bullet_under_item(target, el, lst, "last")
+                    f"parent {pspec!r} is not a bullet (ListItem) or a heading "
+                    f"(section); got {ttype} -- paragraphs are leaves")
             placed.add(ref)
 
         self._save(self._emit(doc))
