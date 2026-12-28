@@ -237,6 +237,13 @@ def md_get(path: str, uuid: str) -> str:
     content (marker stripped), and its ancestor chain (headings/bullets it
     sits under, each with uuid).
 
+    The result carries an explicit `content_length` field (the clean content's
+    character count) BEFORE the content line: the tool always returns the full
+    content, and the field lets a client verify completeness independently --
+    a display-side truncation of the result (harness head+tail preservation,
+    context pressure) is then detectable as length/content mismatch instead of
+    being mistaken for data loss (2026-12-28 issue report, issue 2).
+
     path: absolute path to the markdown file. uuid: the element's marker uuid
     (from md_list_sections / md_list_bullets / md_search).
     """
@@ -264,7 +271,8 @@ def md_get(path: str, uuid: str) -> str:
     else:
         raise ValueError(f"unsupported element type: {t}")
 
-    lines = [f"type: {kind}", f"uuid: {uuid}", f"content: {content}"]
+    lines = [f"type: {kind}", f"uuid: {uuid}",
+             f"content_length: {len(content)}", f"content: {content}"]
     anc_lines = []
     for a in ancestors:
         at = a.get_type()
