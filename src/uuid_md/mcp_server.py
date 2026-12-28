@@ -36,6 +36,7 @@ from mcp.server.mcpserver.tools.base import ToolError
 
 from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
                                _find_owner, convert_markdown, export_clean)
+from uuid_md.uuid7 import new_uuid7
 
 _UUID_RE = re.compile(r"\^\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]")
 
@@ -121,6 +122,20 @@ def md_ping() -> str:
     Connectivity check for the client (e.g. Goose); no markdown operations.
     """
     return f"pong (uuid_md {SERVER_VERSION}, mcp 2.x)"
+
+
+@server.tool()
+@wrap_errors
+def uuid() -> str:
+    """Mint a fresh UUIDv7: lowercase 8-4-4-4-12 hex with the version nibble
+    7 -- the strict pattern batch_key requires. No params; nothing is written
+    (pure mint). The result is self-checked against the batch-key pattern
+    before being returned, so a value from this tool is always suitable as a
+    batch_key (and as any other well-formed uuidv7 need)."""
+    u = new_uuid7()
+    if not _BATCH_KEY_RE.fullmatch(u):
+        raise ValueError(f"minted uuid failed the strict pattern: {u!r}")
+    return u
 
 
 @server.tool()

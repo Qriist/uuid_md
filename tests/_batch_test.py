@@ -186,6 +186,21 @@ p5 = fresh()
 u5 = srv.md_append(p5, "root", "bullet", "plain call")
 check("non-batch append still works", u5 in io.open(p5, encoding="utf-8").read())
 
+# --- 5b. the uuid tool: strict-pattern mint, suitable as a batch_key ---
+import re as _re
+_PAT = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
+mints = [srv.uuid() for _ in range(50)]
+check("uuid tool: every mint matches the strict pattern",
+      all(_PAT.fullmatch(m) for m in mints), str([m for m in mints if not _PAT.fullmatch(m)][:3]))
+check("uuid tool: mints are unique", len(set(mints)) == 50)
+check("uuid tool: version nibble is 7", all(m[14] == "7" for m in mints))
+# end-to-end: a minted key drives a real batch
+k = srv.uuid()
+srv.md_append(p5, "root", "bullet", "batch-with-minted-key",
+              batch_key=k, batch_index=0, batch_total=1)
+check("uuid tool: minted key works as batch_key",
+      "batch-with-minted-key" in io.open(p5, encoding="utf-8").read())
+
 # --- 6. batch mixing verbs: append + edit + tree in index order ---
 p6 = fresh()
 h6 = MarkoDoc(p6).append("root", "heading", "Mix", level=2)
