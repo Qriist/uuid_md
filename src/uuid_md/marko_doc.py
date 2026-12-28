@@ -18,7 +18,10 @@ Fail-closed invariants (HANDOFF sections 12-13):
 - documents must be LF-only (position resolution assumes LF);
 - duplicate markers are rejected (addressing requires uniqueness);
 - mutation refuses files containing unsupported block types (code blocks,
-  quotes, thematic breaks, HTML, link-ref defs -- HANDOFF 6.2);
+  quotes, thematic breaks, HTML, link-ref defs -- HANDOFF 6.2), and the
+  save path re-validates the shaped text so a write can never INTRODUCE
+  an unsupported block (2026-12-28 issue-1 backstop; prevention: shape.py
+  glues line-start <token>s so wrapping never forms HTML blocks);
 - content is single-line and must not contain marker-shaped text;
 - heading levels are ints in 1..6.
 
@@ -312,7 +315,25 @@ class MarkoDoc:
 
     def _save(self, text: str) -> None:
         """Atomic write through the shared helper (HANDOFF 13): a failed or
-        interrupted write never truncates the target."""
+        interrupted write never truncates the target.
+
+        Write-time validation (2026-12-28, issue report issue 1): the shaped
+        text is re-parsed and checked against the supported subset BEFORE the
+        write. Emission shaping (line wrapping) can introduce block-level
+        structure the caller never wrote; if the text about to be persisted
+        contains an unsupported block, the OFFENDING write is refused here --
+        the document never enters the poisoned state where every later
+        mutation is refused. Prevention lives in shape.py's glue rule; this
+        is the fail-at-the-offender backstop."""
+        doc = self._parse(text)
+        try:
+            _check_supported_blocks(doc)
+        except ValueError:
+            raise ValueError(
+                "the write being saved would introduce an unsupported block "
+                "into the document -- refused at the offending write (the "
+                "document would otherwise be poisoned for all later "
+                "mutations); rephrase the content and retry")
         _atomic_write(self.path, text)
 
     def _parse(self, text: str):

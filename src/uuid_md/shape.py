@@ -7,8 +7,11 @@ established (2026-12-22):
   flush -- an indent would falsely imply nesting);
 - marker protection: a ^[uuid] marker is never split;
 - marker-word glue: a token that would START a line as markdown syntax
-  (bare -, +, *, number-period, #, >) glues to the previous piece instead --
-  overflowing the width by one token rather than changing structure;
+  (bare -, +, *, number-period, #, >, or an angle-bracket <token>) glues to
+  the previous piece instead -- overflowing the width by one token rather
+  than changing structure (the <token> rule closes the 2026-12-28 HTMLBlock
+  poison class: line-initial angle tokens parse as HTMLBlock and brick the
+  document's mutability);
 - headings are never wrapped (single-line in markdown).
 
 Also provides collapse_inline_breaks: parsing a wrapped file embeds the hard
@@ -29,7 +32,14 @@ from marko.inline import LineBreak, RawText
 
 WRAP_WIDTH = 100
 
-_MARKER_WORD = re.compile(r"^[-+*]$|^\d+[.)]$|^[#>]")
+# A wrapped line must never START with a token that markdown reinterprets as
+# block syntax: list bullets (- + *), ordered markers, headings (#), quotes
+# (>), or angle-bracket tokens (<tag>). The last one is the 2026-12-28 poison
+# class (UUID_MD_ISSUE_REPORT issue 1): marko classifies a line-initial
+# <token> as an HTMLBlock, which the supported-subset guard then refuses --
+# bricking every later mutation of the document. Glue keeps the line-start
+# impossible; token interiors are never split anyway (word-based wrapping).
+_MARKER_WORD = re.compile(r"^[-+*]$|^\d+[.)]$|^[#>]|^<")
 _LIST_LINE = re.compile(r"^\s*([-*+]|\d+[.)])\s")
 
 
