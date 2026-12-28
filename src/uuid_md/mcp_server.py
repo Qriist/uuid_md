@@ -10,6 +10,10 @@ Design positions in force (HANDOFF section 9):
 3. fail closed -- explicit errors, never a silent default;
 4. multi-line content is REJECTED (resolved 2026-12-22 under build discretion);
 5. no general batch verb (append_tree covers construction -- HANDOFF 13);
+   SUPERSEDED in part 2026-12-28: ordered batch PARAMETERS (batch_key /
+   batch_index / batch_total) on the mutating tools -- concurrent same-block
+   calls cache until the batch arrives, then apply in index order in one
+   atomic cycle (see the batch coordinator below);
 6. Python + mcp 2.x MCPServer, stdio.
 
 This module is part of the installed uuid_md package: it imports its sibling
@@ -21,6 +25,8 @@ import io
 import json
 import os
 import re
+import threading
+import time
 from typing import Optional
 
 import marko
@@ -387,10 +393,165 @@ def _validate_parent(path: str, parent) -> None:
             f"(section); got {node.get_type()} -- paragraphs are leaves")
 
 
+# ---------- ordered batches (2026-12-28) ----------
+# Same-block tool calls dispatch CONCURRENTLY, so issuance order is not
+# preserved: N appends in one block can land on disk in any order (field
+# observation: all persisted, order scrambled, zero caller-side signal).
+# The batch parameters restore deterministic ordering: calls sharing a
+# (path, batch_key) cache until the whole batch has arrived, then the
+# completing call applies ALL of them in batch_index order in ONE atomic
+# cycle (MarkoDoc.apply_ops -- single parse, single write, all-or-nothing).
+#
+# Semantics ruled 2026-12-28:
+# - all three params or none; batch_key non-empty; batch_total >= 1;
+#   batch_index in 0..batch_total-1, unique within the batch;
+# - a key already in flight on the same path with a different total, or
+#   already complete/executing, is refused (fresh key per batch);
+# - TIMEOUT governs ARRIVAL only (default 15s, env UUID_MD_BATCH_TIMEOUT):
+#   an incomplete batch fails every waiter loudly, nothing is applied;
+#   once the batch is complete, execution is waited out (one cycle);
+# - any op failing inside the batch aborts the WHOLE batch (nothing
+#   written); every caller receives the failure;
+# - batching requires concurrent dispatch: a client that serializes the
+#   calls will see the arrival timeout -- issue them in one block.
+
+_BATCHES = {}  # (realpath, batch_key) -> _BatchState
+_BATCH_GUARD = threading.Lock()
+_BATCH_TIMEOUT_DEFAULT = 15.0
+
+
+class _BatchState:
+    def __init__(self, total: int):
+        self.total = total
+        self.slots = [None] * total   # index -> (impl_name, kwargs)
+        self.arrived = 0
+        self.complete = False         # all slots filled
+        self.finished = False         # executed (or aborted): results/error valid
+        self.results = None           # list aligned to index
+        self.error = None
+        self.cond = threading.Condition()
+
+
+def _batch_timeout() -> float:
+    try:
+        return float(os.environ.get("UUID_MD_BATCH_TIMEOUT", "")) or _BATCH_TIMEOUT_DEFAULT
+    except ValueError:
+        return _BATCH_TIMEOUT_DEFAULT
+
+
+def _check_batch_params(batch_key, batch_index, batch_total) -> None:
+    """All three batch params or none; ranges validated (fail closed)."""
+    given = (batch_key is not None, batch_index is not None,
+             batch_total is not None)
+    if any(given) and not all(given):
+        raise ValueError(
+            "batch_key, batch_index, and batch_total must all be supplied "
+            "together (or none of them)")
+    if batch_key is None:
+        return
+    if not isinstance(batch_key, str) or not batch_key:
+        raise ValueError("batch_key must be a non-empty string")
+    if not isinstance(batch_total, int) or isinstance(batch_total, bool) or batch_total < 1:
+        raise ValueError("batch_total must be an int >= 1")
+    if (not isinstance(batch_index, int) or isinstance(batch_index, bool)
+            or not 0 <= batch_index < batch_total):
+        raise ValueError(f"batch_index must be an int in 0..{batch_total - 1}")
+
+
+def _retire(key, state) -> None:
+    with _BATCH_GUARD:
+        if _BATCHES.get(key) is state:
+            del _BATCHES[key]
+
+
+def _run_batched(path, op_name, op_kwargs, batch_key, batch_index, batch_total):
+    """The batched path of a mutating tool. Caches this call's op until the
+    batch completes; the completing call executes the whole batch in index
+    order via MarkoDoc.apply_ops; every waiter returns its own op's result
+    or raises the batch's error."""
+    key = (os.path.realpath(os.path.abspath(path)), batch_key)
+    with _BATCH_GUARD:
+        state = _BATCHES.get(key)
+        if state is None:
+            state = _BatchState(batch_total)
+            _BATCHES[key] = state
+    with state.cond:
+        if state.total != batch_total:
+            raise ValueError(
+                f"batch_key {batch_key!r} is already in flight on this path "
+                f"with batch_total {state.total}")
+        if state.complete or state.finished:
+            raise ValueError(
+                f"batch_key {batch_key!r} is already complete or executing -- "
+                f"use a fresh batch_key for a new batch")
+        if state.slots[batch_index] is not None:
+            raise ValueError(
+                f"batch_index {batch_index} is already filled within "
+                f"batch_key {batch_key!r}")
+        state.slots[batch_index] = (op_name, op_kwargs)
+        state.arrived += 1
+        completer = state.arrived == state.total
+        if completer:
+            state.complete = True
+        state.cond.notify_all()
+
+    if completer:
+        # execute immediately: one atomic ordered cycle for the whole batch
+        try:
+            doc = MarkoDoc(path)
+            ordered = [state.slots[i] for i in range(state.total)]
+            results = doc.apply_ops(ordered)
+            with state.cond:
+                state.results = results
+                state.error = None
+        except Exception as e:
+            with state.cond:
+                state.results = None
+                state.error = e
+        finally:
+            with state.cond:
+                state.finished = True
+                state.cond.notify_all()
+            _retire(key, state)
+        with state.cond:
+            if state.error is not None:
+                raise state.error
+            return state.results[batch_index]
+
+    # waiter: the arrival timeout governs; once the batch is complete,
+    # execution is waited out (a single bounded cycle).
+    timeout = _batch_timeout()
+    deadline = time.monotonic() + timeout
+    with state.cond:
+        while not state.finished:
+            if state.complete:
+                state.cond.wait(0.5)
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if state.error is None:
+                    state.error = ValueError(
+                        f"batch {batch_key!r} incomplete: {state.arrived} "
+                        f"of {state.total} calls arrived within "
+                        f"{timeout:g}s -- the batch was NOT applied")
+                state.finished = True
+                state.cond.notify_all()
+                break
+            state.cond.wait(remaining)
+        error = state.error
+        results = state.results
+    if error is not None:
+        _retire(key, state)
+        raise error
+    return results[batch_index]
+
+
 @server.tool()
 @wrap_errors
 def md_append(path: str, parent: str, element: str, content: str,
-              level: Optional[int] = None, sibling: Optional[str] = None) -> str:
+              level: Optional[int] = None, sibling: Optional[str] = None,
+              batch_key: Optional[str] = None, batch_index: Optional[int] = None,
+              batch_total: Optional[int] = None) -> str:
     """Append a new element as the LAST child of `parent`; returns the minted uuid.
 
     path: absolute path to an existing markdown file.
@@ -413,19 +574,37 @@ def md_append(path: str, parent: str, element: str, content: str,
       inside the bullet's subtree) -- mismatch is refused. The
       insert/append position distinction is superseded by the anchor. A
       standalone bullet that would re-merge into an adjacent list is refused.
+    batch_key / batch_index / batch_total: optional ORDERED-BATCH params
+      (ruled 2026-12-28) -- all three or none. Concurrent same-block calls
+      sharing a batch_key cache until the whole batch (batch_total calls,
+      each with a unique batch_index in 0..batch_total-1) has arrived, then
+      apply in batch_index order in ONE atomic cycle: deterministic disk
+      order, all-or-nothing. An incomplete batch fails loudly at the arrival
+      timeout (default 15s, env UUID_MD_BATCH_TIMEOUT), applying nothing.
+      Issue the calls in ONE block -- a serializing client will hit the
+      timeout. Other mutating tools take the same params.
     """
     _check_content(content)
     _require_file(path)
     _validate_parent(path, parent)
-    doc = MarkoDoc(path)
+    _check_batch_params(batch_key, batch_index, batch_total)
     attrs = {} if level is None else {"level": level}
+    if batch_key is not None:
+        return _run_batched(
+            path, "_mutate_impl",
+            {"parent": parent, "element": element, "content": content,
+             "position": "last", "sibling": sibling, **attrs},
+            batch_key, batch_index, batch_total)
+    doc = MarkoDoc(path)
     return doc.append(parent, element, content, sibling=sibling, **attrs)
 
 
 @server.tool()
 @wrap_errors
 def md_insert(path: str, parent: str, element: str, content: str,
-              level: Optional[int] = None, sibling: Optional[str] = None) -> str:
+              level: Optional[int] = None, sibling: Optional[str] = None,
+              batch_key: Optional[str] = None, batch_index: Optional[int] = None,
+              batch_total: Optional[int] = None) -> str:
     """Insert a new element as the FIRST / immediate child of `parent`; returns
     the minted uuid. Same contract as md_append (path/parent/element/content/
     level/sibling).
@@ -438,45 +617,79 @@ def md_insert(path: str, parent: str, element: str, content: str,
     sibling (ruled 2026-12-23, HANDOFF 17): same anchor semantics as
     md_append -- when set, it SUPERSEDES the first/last position: the element
     is placed directly after the sibling (join-or-new-block rule).
+
+    batch_key / batch_index / batch_total: same ordered-batch params as
+    md_append (see its docstring for the full contract).
     """
     _check_content(content)
     _require_file(path)
     _validate_parent(path, parent)
-    doc = MarkoDoc(path)
+    _check_batch_params(batch_key, batch_index, batch_total)
     attrs = {} if level is None else {"level": level}
+    if batch_key is not None:
+        return _run_batched(
+            path, "_mutate_impl",
+            {"parent": parent, "element": element, "content": content,
+             "position": "first", "sibling": sibling, **attrs},
+            batch_key, batch_index, batch_total)
+    doc = MarkoDoc(path)
     return doc.insert(parent, element, content, sibling=sibling, **attrs)
 
 
 @server.tool()
 @wrap_errors
-def md_edit(path: str, uuid: str, content: str, level: Optional[int] = None) -> str:
+def md_edit(path: str, uuid: str, content: str, level: Optional[int] = None,
+            batch_key: Optional[str] = None, batch_index: Optional[int] = None,
+            batch_total: Optional[int] = None) -> str:
     """Edit an element's content, keeping its uuid marker; returns the new
     clean content. A bullet edit replaces only the bullet's OWN text (nested
     sub-bullets survive). Headings may re-give `level` (default keeps it).
+
+    batch_key / batch_index / batch_total: same ordered-batch params as
+    md_append (see its docstring for the full contract).
     """
     _check_content(content)
     _require_file(path)
-    doc = MarkoDoc(path)
+    _check_batch_params(batch_key, batch_index, batch_total)
     attrs = {} if level is None else {"level": level}
+    if batch_key is not None:
+        return _run_batched(
+            path, "_edit_impl",
+            {"uuid": uuid, "content": content, **attrs},
+            batch_key, batch_index, batch_total)
+    doc = MarkoDoc(path)
     return doc.edit(uuid, content, **attrs)
 
 
 @server.tool()
 @wrap_errors
-def md_delete(path: str, uuid: str) -> str:
+def md_delete(path: str, uuid: str,
+              batch_key: Optional[str] = None, batch_index: Optional[int] = None,
+              batch_total: Optional[int] = None) -> str:
     """Delete an element by uuid; returns the deleted element's clean content.
     A bullet delete removes its WHOLE SUBTREE (outliner convention); an emptied
     List is cleaned up. The scope is exactly the addressed element -- nothing
     wider is ever touched.
+
+    batch_key / batch_index / batch_total: same ordered-batch params as
+    md_append (see its docstring for the full contract).
     """
     _require_file(path)
+    _check_batch_params(batch_key, batch_index, batch_total)
+    if batch_key is not None:
+        return _run_batched(
+            path, "_delete_impl", {"uuid": uuid},
+            batch_key, batch_index, batch_total)
     doc = MarkoDoc(path)
     return doc.delete(uuid)
 
 
 @server.tool()
 @wrap_errors
-def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
+def md_append_tree(path: str, nodes: list, parent: str = "root",
+                   batch_key: Optional[str] = None,
+                   batch_index: Optional[int] = None,
+                   batch_total: Optional[int] = None) -> str:
     """Append a whole element tree in ONE atomic call, using transient x-refs.
 
     nodes: list of objects, each with:
@@ -503,8 +716,17 @@ def md_append_tree(path: str, nodes: list, parent: str = "root") -> str:
     All-or-nothing: any validation failure (bad/duplicate/unknown ref, cycle,
     bad content or level or parent) writes nothing. Returns a JSON map of
     ref -> minted uuid for chaining follow-up calls.
+
+    batch_key / batch_index / batch_total: same ordered-batch params as
+    md_append (see its docstring for the full contract).
     """
     _require_file(path)
+    _check_batch_params(batch_key, batch_index, batch_total)
+    if batch_key is not None:
+        result = _run_batched(
+            path, "_append_tree_impl", {"parent": parent, "nodes": nodes},
+            batch_key, batch_index, batch_total)
+        return json.dumps(result, indent=2)
     doc = MarkoDoc(path)
     result = doc.append_tree(parent, nodes)
     return json.dumps(result, indent=2)

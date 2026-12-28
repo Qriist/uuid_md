@@ -8,7 +8,10 @@ handed to/from callers is clean (marker stripped).
 
 Verbs: insert, append, edit, delete (single-element), and append_tree (a whole
 element tree in one atomic call, using request-local x-prefixed transient refs
--- HANDOFF section 13).
+-- HANDOFF section 13). apply_ops runs an ordered op sequence in one
+load-mutate-save cycle -- the server-side batch path (2026-12-28: concurrent
+same-block calls cache until the batch arrives, then apply in batch_index
+order, atomically).
 
 Fail-closed invariants (HANDOFF sections 12-13):
 - writes are atomic (temp file + fsync + os.replace; a failed write never
@@ -451,13 +454,15 @@ class MarkoDoc:
         with _file_lock(self.path):
             return self._edit_impl(uuid, content, **attrs)
 
-    def _edit_impl(self, uuid: str, content: str, **attrs):
+    def _edit_impl(self, uuid: str, content: str, preloaded=None, save=True, **attrs):
         """Replace an element's content, keeping its uuid marker.
         Bullet: replaces only the bullet's OWN text (nested sub-bullets survive).
         Heading: 'level' may be re-given (default keeps the original level).
         Returns the new clean content (unchanged uuid)."""
         _check_content(content, "edit content")
-        text, doc = self._load_mut()
+        if preloaded is None:
+            preloaded = self._load_mut()
+        text, doc = preloaded
         owner, ancestors = _find_with_ancestors(text, doc, uuid)
         if owner is None:
             raise KeyError(f"uuid not found: {uuid}")
@@ -479,7 +484,8 @@ class MarkoDoc:
             parent.children[parent.children.index(owner)] = new
         else:
             raise ValueError(f"cannot edit element type: {t}")
-        self._save(self._emit(doc))
+        if save:
+            self._save(self._emit(doc))
         return content
 
     def delete(self, uuid: str):
@@ -488,11 +494,13 @@ class MarkoDoc:
         with _file_lock(self.path):
             return self._delete_impl(uuid)
 
-    def _delete_impl(self, uuid: str):
+    def _delete_impl(self, uuid: str, preloaded=None, save=True):
         """Delete an element by uuid. Deleting a bullet removes its whole
         subtree (nested sub-bullets go with it); if a List is left empty it is
         removed too. Returns the deleted element's clean content."""
-        text, doc = self._load_mut()
+        if preloaded is None:
+            preloaded = self._load_mut()
+        text, doc = preloaded
         owner, ancestors = _find_with_ancestors(text, doc, uuid)
         if owner is None:
             raise KeyError(f"uuid not found: {uuid}")
@@ -521,7 +529,8 @@ class MarkoDoc:
                 if len(ancestors) >= 2:
                     gparent = ancestors[-2]
                     del gparent.children[gparent.children.index(parent)]
-        self._save(self._emit(doc))
+        if save:
+            self._save(self._emit(doc))
         return content
 
     def append_tree(self, parent, nodes) -> dict:
@@ -530,7 +539,7 @@ class MarkoDoc:
         with _file_lock(self.path):
             return self._append_tree_impl(parent, nodes)
 
-    def _append_tree_impl(self, parent, nodes) -> dict:
+    def _append_tree_impl(self, parent, nodes, preloaded=None, save=True) -> dict:
         """Build a whole element tree in ONE parse/mutate/render/save cycle.
 
         parent: graft point -- "root", an existing bullet (ListItem) uuid, or
@@ -560,7 +569,9 @@ class MarkoDoc:
         """
         if not isinstance(nodes, list) or not nodes:
             raise ValueError("nodes must be a non-empty list")
-        text, doc = self._load_mut()
+        if preloaded is None:
+            preloaded = self._load_mut()
+        text, doc = preloaded
 
         # graft point
         if parent == "root":
@@ -735,7 +746,8 @@ class MarkoDoc:
                     f"(section); got {ttype} -- paragraphs are leaves")
             placed.add(ref)
 
-        self._save(self._emit(doc))
+        if save:
+            self._save(self._emit(doc))
         return {ref: ref_map[ref][1] for ref in order}
 
     def _mutate(self, parent, element, content, position, sibling=None, **attrs) -> str:
@@ -745,12 +757,15 @@ class MarkoDoc:
             return self._mutate_impl(parent, element, content, position,
                                      sibling=sibling, **attrs)
 
-    def _mutate_impl(self, parent, element, content, position, sibling=None, **attrs) -> str:
+    def _mutate_impl(self, parent, element, content, position, sibling=None,
+                     preloaded=None, save=True, **attrs) -> str:
         if element not in ("heading", "bullet", "paragraph"):
             raise ValueError(f"unknown element type: {element!r}")
         _check_content(content, "content")
         uuid = mint()
-        text, doc = self._load_mut()
+        if preloaded is None:
+            preloaded = self._load_mut()
+        text, doc = preloaded
         root = doc  # Document node; children are top-level blocks
 
         if parent != "root":
@@ -831,8 +846,43 @@ class MarkoDoc:
                 self._place_in_section(root, node, None, position,
                                        is_bullet=True, lst=lst, item=item)
 
-        self._save(self._emit(doc))
+        if save:
+            self._save(self._emit(doc))
         return uuid
+
+    # ---- batch path (2026-12-28): ordered ops in ONE load-mutate-save ----
+    def apply_ops(self, ops) -> list:
+        """Apply an ordered sequence of operations in ONE load-mutate-save
+        cycle: the whole batch shares a single parse, a single emission, and
+        a single atomic write, under the file lock.
+
+        ops: list of (impl_method_name, kwargs) -- the _*_impl verbs with
+        preloaded/save suppressed (this method owns both). Ops apply in list
+        order; address resolution is by uuid against the batch's base text,
+        so an op may address an element a previous op created or edited.
+
+        All-or-nothing: any op raising aborts the whole batch -- nothing is
+        written, and the failure names the failing op index. Returns the list
+        of per-op results in order.
+        """
+        if not ops:
+            raise ValueError("apply_ops requires a non-empty ops list")
+        with _file_lock(self.path):
+            preloaded = self._load_mut()
+            doc = preloaded[1]
+            results = []
+            for i, (name, kwargs) in enumerate(ops):
+                impl = getattr(self, name, None)
+                if impl is None or not name.startswith("_"):
+                    raise ValueError(f"batch op {i}: unknown impl {name!r}")
+                try:
+                    results.append(impl(preloaded=preloaded, save=False, **kwargs))
+                except Exception as e:
+                    raise ValueError(
+                        f"batch op {i} ({name}) failed: {e} -- the whole "
+                        f"batch is aborted, nothing was written") from e
+            self._save(self._emit(doc))
+            return results
 
     # ---- placement helpers ----
     def _place(self, node, new, position, is_bullet):
