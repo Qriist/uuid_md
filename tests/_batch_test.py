@@ -43,7 +43,7 @@ tmp = tempfile.mkdtemp(prefix="uuidmd_batcht_")
 # Five appends issued with staggered sleeps so ARRIVAL order != index order.
 p = fresh()
 MarkoDoc(p).append("root", "heading", "Batch", level=1)
-KEY = "order-test"
+KEY = "01888888-0000-7000-8000-0000000000a1"
 TOTAL = 5
 delays = [0.35, 0.0, 0.25, 0.1, 0.15]  # arrival order differs from indices
 results = {}
@@ -81,14 +81,14 @@ def member2(i):
     try:
         if i == 0:
             srv.md_append(p2, "root", "bullet", "batch-good-1",
-                          batch_key="atomic", batch_index=0, batch_total=3)
+                          batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=0, batch_total=3)
         elif i == 1:
             srv.md_append(p2, "root", "bullet", "batch-bad",
-                          batch_key="atomic", batch_index=1, batch_total=3)
+                          batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=1, batch_total=3)
         else:
             # edit a uuid that does not exist -> fails inside the batch
             srv.md_edit(p2, "00000000-0000-7000-8000-000000000000", "nope",
-                        batch_key="atomic", batch_index=2, batch_total=3)
+                        batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=2, batch_total=3)
     except Exception as e:
         errs[i] = e
 
@@ -109,7 +109,7 @@ before3 = io.open(p3, encoding="utf-8").read()
 t0 = time.monotonic()
 try:
     srv.md_append(p3, "root", "bullet", "lonely",
-                  batch_key="incomplete", batch_index=0, batch_total=2)
+                  batch_key="01888888-0000-7000-8000-0000000000a3", batch_index=0, batch_total=2)
     check("incomplete batch raises", False, "no raise")
 except Exception as e:
     elapsed = time.monotonic() - t0
@@ -118,7 +118,7 @@ except Exception as e:
 check("incomplete batch: nothing written", io.open(p3, encoding="utf-8").read() == before3)
 # the key is free again after the abort
 srv.md_append(p3, "root", "bullet", "after-abort",
-              batch_key="incomplete", batch_index=0, batch_total=1)
+              batch_key="01888888-0000-7000-8000-0000000000a3", batch_index=0, batch_total=1)
 check("key reusable after abort (total=1 batch)",
       "after-abort" in io.open(p3, encoding="utf-8").read())
 
@@ -130,7 +130,9 @@ try:
 except Exception as e:
     check("partial batch params refused", "together" in str(e), str(e))
 try:
-    srv.md_append(p4, "root", "bullet", "x", batch_key="k", batch_index=5, batch_total=3)
+    srv.md_append(p4, "root", "bullet", "x",
+                  batch_key="01888888-0000-7000-8000-0000000000a9",
+                  batch_index=5, batch_total=3)
     check("out-of-range batch_index refused", False, "no raise")
 except Exception as e:
     check("out-of-range batch_index refused", "batch_index" in str(e), str(e))
@@ -142,7 +144,7 @@ errs4 = {}
 def dup_member(i):
     try:
         srv.md_append(p4, "root", "bullet", f"dup-{i}",
-                      batch_key="dup", batch_index=0, batch_total=2)
+                      batch_key="01888888-0000-7000-8000-0000000000a4", batch_index=0, batch_total=2)
     except Exception as e:
         errs4[i] = e
 
@@ -156,6 +158,28 @@ check("duplicate batch_index refused",
 check("duplicate-index batch: the lone slot waiter times out",
       any("incomplete" in str(e) for e in errs4.values()),
       str({k: str(v) for k, v in errs4.items()}))
+
+# --- 4b. batch_key pattern: strict UUIDv7 (Qatena) ---
+for bad_key, label in [
+    ("not-a-uuid", "free-text"),
+    ("01888888-0000-4000-8000-000000000001", "version 4 (not v7)"),
+    ("01888888-0000-7000-8000-00000000000G", "non-hex char"),
+    ("01888888000070008000000000000001", "no hyphens"),
+    ("01888888-0000-7000-8000-00000000000A", "uppercase hex"),
+    ("01888888-0000-7000-8000", "truncated"),
+]:
+    try:
+        srv.md_append(p4, "root", "bullet", "x", batch_key=bad_key,
+                      batch_index=0, batch_total=1)
+        check(f"batch_key pattern refuses {label}", False, "no raise")
+    except Exception as e:
+        check(f"batch_key pattern refuses {label}", "UUIDv7" in str(e), str(e))
+# a valid strict uuidv7 key passes validation (total=1 completes at once)
+srv.md_append(p4, "root", "bullet", "valid-key",
+              batch_key="01888888-0000-7000-8000-0000000000b1",
+              batch_index=0, batch_total=1)
+check("valid strict UUIDv7 key accepted",
+      "valid-key" in io.open(p4, encoding="utf-8").read())
 
 # --- 5. non-batch path untouched ---
 p5 = fresh()
@@ -174,14 +198,14 @@ def mix_member(i):
     try:
         if i == 0:
             res6[i] = srv.md_append(p6, "root", "bullet", "first",
-                                    batch_key="mix", batch_index=0, batch_total=3)
+                                    batch_key="01888888-0000-7000-8000-0000000000a5", batch_index=0, batch_total=3)
         elif i == 1:
             res6[i] = srv.md_edit(p6, h6, "Mix renamed",
-                                  batch_key="mix", batch_index=1, batch_total=3)
+                                  batch_key="01888888-0000-7000-8000-0000000000a5", batch_index=1, batch_total=3)
         else:
             res6[i] = srv.md_append_tree(
                 p6, [{"ref": "xT", "element": "bullet", "content": "tree-in-batch"}],
-                parent="root", batch_key="mix", batch_index=2, batch_total=3)
+                parent="root", batch_key="01888888-0000-7000-8000-0000000000a5", batch_index=2, batch_total=3)
     except Exception as e:
         errs6[i] = e
 

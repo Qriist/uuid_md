@@ -403,7 +403,8 @@ def _validate_parent(path: str, parent) -> None:
 # cycle (MarkoDoc.apply_ops -- single parse, single write, all-or-nothing).
 #
 # Semantics ruled 2026-12-28:
-# - all three params or none; batch_key non-empty; batch_total >= 1;
+# - all three params or none; batch_key a STRICT UUIDv7 (Qatena pattern,
+#   _BATCH_KEY_RE fullmatch); batch_total >= 1;
 #   batch_index in 0..batch_total-1, unique within the batch;
 # - a key already in flight on the same path with a different total, or
 #   already complete/executing, is refused (fresh key per batch);
@@ -418,6 +419,14 @@ def _validate_parent(path: str, parent) -> None:
 _BATCHES = {}  # (realpath, batch_key) -> _BatchState
 _BATCH_GUARD = threading.Lock()
 _BATCH_TIMEOUT_DEFAULT = 15.0
+
+# Qatena's strict UUIDv7 pattern (ruled 2026-12-28): batch_key must be a
+# full-match lowercase-hex UUIDv7 -- 8-4-4-4-12 with the version nibble 7.
+# The key is an in-memory correlation label only (never written to the
+# document), but the strict shape keeps batch keys uniform, sortable, and
+# machine-minted rather than free-text.
+_BATCH_KEY_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class _BatchState:
@@ -449,8 +458,12 @@ def _check_batch_params(batch_key, batch_index, batch_total) -> None:
             "together (or none of them)")
     if batch_key is None:
         return
-    if not isinstance(batch_key, str) or not batch_key:
-        raise ValueError("batch_key must be a non-empty string")
+    if not isinstance(batch_key, str) or not _BATCH_KEY_RE.fullmatch(batch_key):
+        raise ValueError(
+            "batch_key must be a strict UUIDv7 (Qatena pattern: lowercase "
+            "8-4-4-4-12 hex, version nibble 7, e.g. "
+            "01888888-0000-7000-8000-000000000001); free-text keys are "
+            "rejected")
     if not isinstance(batch_total, int) or isinstance(batch_total, bool) or batch_total < 1:
         raise ValueError("batch_total must be an int >= 1")
     if (not isinstance(batch_index, int) or isinstance(batch_index, bool)
@@ -575,7 +588,9 @@ def md_append(path: str, parent: str, element: str, content: str,
       insert/append position distinction is superseded by the anchor. A
       standalone bullet that would re-merge into an adjacent list is refused.
     batch_key / batch_index / batch_total: optional ORDERED-BATCH params
-      (ruled 2026-12-28) -- all three or none. Concurrent same-block calls
+      (ruled 2026-12-28) -- all three or none. batch_key must be a STRICT
+      UUIDv7 (Qatena pattern: lowercase 8-4-4-4-12 hex, version nibble 7;
+      free-text rejected). Concurrent same-block calls
       sharing a batch_key cache until the whole batch (batch_total calls,
       each with a unique batch_index in 0..batch_total-1) has arrived, then
       apply in batch_index order in ONE atomic cycle: deterministic disk
