@@ -23,7 +23,11 @@ Fail-closed invariants (HANDOFF sections 12-13):
   an unsupported block (2026-12-28 issue-1 backstop; prevention: shape.py
   glues line-start <token>s so wrapping never forms HTML blocks);
 - content is single-line and must not contain marker-shaped text;
-- heading levels are ints in 1..6.
+- heading levels are ints in 1..6;
+- mutations of one file are serialized in-process (per-file lock across
+  load -> mutate -> save; 2026-12-28 issue 3), and _save refuses to write
+  over a file that changed on disk since the operation read it (best-effort
+  stale-write detection for out-of-process races).
 
 Element types: "heading" (attr: level), "bullet", "paragraph".
 Parent model (ruled 2026-12-23): "root", a bullet uuid (nesting), or a
@@ -43,6 +47,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 
 import marko
 from marko.block import BlockElement
@@ -62,6 +67,33 @@ MARK_PLAIN_RE = re.compile(r"\^\[" + _UUID36 + r"\]")
 
 def mint() -> str:
     return new_uuid7()
+
+
+# --- per-file mutual exclusion (2026-12-28 issue report, issue 3) ---
+# The editing style is read-modify-write-rename; without mutual exclusion,
+# concurrent mutations of the SAME file race: the in-memory model applies
+# every op while the disk writes interleave, and some writes are silently
+# LOST (reproduced 2026-12-28: 3 concurrent appends, 1 persisted, 0 errors).
+# Every mutating verb holds the file's lock across load -> mutate -> save.
+# Scope: in-process (the MCP server dispatches sync tool calls on threads --
+# the reported race). Out-of-process races are covered best-effort by the
+# stale-write check in _save (mtime+size sampled at load, compared at save:
+# a file changed underneath the operation fails loudly instead of being
+# written over).
+_FILE_LOCKS = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _file_lock(path: str):
+    """The re-entrant lock guarding all mutations of one file (keyed by
+    real absolute path, so aliases of the same file share one lock)."""
+    key = os.path.realpath(os.path.abspath(path))
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _FILE_LOCKS[key] = lock
+        return lock
 
 
 def _bchildren(el):
@@ -186,6 +218,13 @@ def _atomic_write(path: str, text: str) -> None:
 
 
 def convert_markdown(source: str, target: str) -> dict:
+    """Public entry: holds the target's lock so the must-not-exist check
+    and the write cannot race (issue 3)."""
+    with _file_lock(target):
+        return _convert_markdown_impl(source, target)
+
+
+def _convert_markdown_impl(source: str, target: str) -> dict:
     """Convert an arbitrary (plain) markdown file into uuid_md format:
     extract the supported elements (headings / bullets / paragraphs, with
     nesting), re-emit them through append_tree with fresh markers and shaped
@@ -301,6 +340,7 @@ class MarkoDoc:
 
     def __init__(self, path: str):
         self.path = path
+        self._load_stamp = None  # (mtime_ns, size) sampled at load; see _save
 
     # ---- io (read-before-write: build full text, then write) ----
     def _load(self) -> str:
@@ -334,6 +374,13 @@ class MarkoDoc:
                 "into the document -- refused at the offending write (the "
                 "document would otherwise be poisoned for all later "
                 "mutations); rephrase the content and retry")
+        if (self._load_stamp is not None
+                and os.path.exists(self.path)
+                and self._stamp() != self._load_stamp):
+            raise ValueError(
+                "file changed on disk since this operation read it "
+                "(concurrent or external modification) -- refusing to write "
+                "over it; re-read the file and retry")
         _atomic_write(self.path, text)
 
     def _parse(self, text: str):
@@ -342,10 +389,18 @@ class MarkoDoc:
     def _render(self, doc) -> str:
         return MarkdownRenderer().render(doc)
 
+    def _stamp(self):
+        """The file's (mtime_ns, size) -- the stale-write sentinel."""
+        st = os.stat(self.path)
+        return (st.st_mtime_ns, st.st_size)
+
     def _load_mut(self):
         """Load + validate for a mutation path: LF-only, marker uniqueness,
-        supported block subset. Returns (text, doc)."""
+        supported block subset. Returns (text, doc). Also samples the
+        stale-write sentinel (issue 3): _save refuses to write over a file
+        that changed on disk since this sample."""
         text = self._load()
+        self._load_stamp = self._stamp() if os.path.exists(self.path) else None
         doc = self._parse(text)
         _check_marker_uniqueness(text)
         _check_supported_blocks(doc)
@@ -391,6 +446,12 @@ class MarkoDoc:
                             sibling=sibling, **attrs)
 
     def edit(self, uuid: str, content: str, **attrs):
+        """Public entry: holds the file lock across the whole mutation
+        (issue 3: concurrent same-file ops serialize)."""
+        with _file_lock(self.path):
+            return self._edit_impl(uuid, content, **attrs)
+
+    def _edit_impl(self, uuid: str, content: str, **attrs):
         """Replace an element's content, keeping its uuid marker.
         Bullet: replaces only the bullet's OWN text (nested sub-bullets survive).
         Heading: 'level' may be re-given (default keeps the original level).
@@ -422,6 +483,12 @@ class MarkoDoc:
         return content
 
     def delete(self, uuid: str):
+        """Public entry: holds the file lock across the whole mutation
+        (issue 3: concurrent same-file ops serialize)."""
+        with _file_lock(self.path):
+            return self._delete_impl(uuid)
+
+    def _delete_impl(self, uuid: str):
         """Delete an element by uuid. Deleting a bullet removes its whole
         subtree (nested sub-bullets go with it); if a List is left empty it is
         removed too. Returns the deleted element's clean content."""
@@ -458,6 +525,12 @@ class MarkoDoc:
         return content
 
     def append_tree(self, parent, nodes) -> dict:
+        """Public entry: holds the file lock across the whole mutation
+        (issue 3: concurrent same-file ops serialize)."""
+        with _file_lock(self.path):
+            return self._append_tree_impl(parent, nodes)
+
+    def _append_tree_impl(self, parent, nodes) -> dict:
         """Build a whole element tree in ONE parse/mutate/render/save cycle.
 
         parent: graft point -- "root" or an existing bullet (ListItem) uuid.
@@ -644,6 +717,13 @@ class MarkoDoc:
         return {ref: ref_map[ref][1] for ref in order}
 
     def _mutate(self, parent, element, content, position, sibling=None, **attrs) -> str:
+        """Public entry: holds the file lock across the whole mutation
+        (issue 3: concurrent same-file ops serialize)."""
+        with _file_lock(self.path):
+            return self._mutate_impl(parent, element, content, position,
+                                     sibling=sibling, **attrs)
+
+    def _mutate_impl(self, parent, element, content, position, sibling=None, **attrs) -> str:
         if element not in ("heading", "bullet", "paragraph"):
             raise ValueError(f"unknown element type: {element!r}")
         _check_content(content, "content")
