@@ -38,10 +38,18 @@ check("wire schema carries additionalProperties: false",
       ping is not None and ping.input_schema.get("additionalProperties") is False,
       str(ping.input_schema if ping else None))
 
-# other tools untouched (the ruling named the ping verb only)
+# md_append hardened by the 2026-12-30 follow-up ruling
+app = next((x for x in tools if x.name == "md_append"), None)
+check("list_tools exposes md_append", app is not None)
+check("md_append wire schema carries additionalProperties: false",
+      app is not None and app.input_schema.get("additionalProperties") is False,
+      str(app.input_schema if app else None))
+
+# other tools untouched (rulings named the ping and append verbs only)
+hardened = {"md_ping", "md_append"}
 others = {x.name: x.input_schema.get("additionalProperties")
-          for x in tools if x.name != "md_ping"}
-check("other tools not hardened by this ruling",
+          for x in tools if x.name not in hardened}
+check("other tools not hardened by these rulings",
       all(v is None for v in others.values()), str(others))
 
 print()

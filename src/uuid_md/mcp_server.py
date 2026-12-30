@@ -1033,19 +1033,21 @@ def md_export(path: str, target: str) -> str:
     return json.dumps(result, indent=2)
 
 
-# ---------- schema hardening (user ruling 2026-12-30) ----------
-# md_ping takes no parameters; the auto-generated schema
-# {"properties": {}, "type": "object"} leaves extra keys unconstrained --
-# close it with additionalProperties: false. The edit rides the registered
+# ---------- schema hardening (user rulings 2026-12-30) ----------
+# Ruled verbs get additionalProperties: false on their auto-generated
+# schema, so an off-contract parameter is refused at the schema level
+# instead of being dropped at argument binding. md_ping first (it takes
+# no parameters; the empty-object schema left extra keys unconstrained),
+# then md_append (user order 2026-12-30). The edit rides the registered
 # Tool's `parameters` field: MCPServer.list_tools reads it verbatim
 # (mcp 2.x exposes no schema-override knob on the decorator).
-_ping_tool = server._tool_manager._tools.get("md_ping")
-if _ping_tool is None:
-    raise RuntimeError(
-        "schema hardening: md_ping is not registered -- the tool surface "
-        "changed; update or remove this block")
-_ping_tool.parameters = dict(_ping_tool.parameters,
-                             additionalProperties=False)
+for _hardened_name in ("md_ping", "md_append"):
+    _tool = server._tool_manager._tools.get(_hardened_name)
+    if _tool is None:
+        raise RuntimeError(
+            f"schema hardening: {_hardened_name} is not registered -- the "
+            "tool surface changed; update or remove this block")
+    _tool.parameters = dict(_tool.parameters, additionalProperties=False)
 
 
 def main() -> None:
