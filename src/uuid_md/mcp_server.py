@@ -21,6 +21,7 @@ modules normally (no sys.path manipulation -- that lives only in the
 repository-local compatibility launcher, HANDOFF 14).
 """
 import functools
+import hashlib
 import io
 import json
 import os
@@ -397,6 +398,33 @@ def _require_file(path: str) -> None:
         raise FileNotFoundError(f"no such file: {path}")
 
 
+def _file_sha512(path: str) -> str:
+    """SHA512 of the file's bytes as written -- the post-write digest key
+    (user ruling 2026-12-29, FR3)."""
+    with open(path, "rb") as f:
+        return hashlib.sha512(f.read()).hexdigest()
+
+
+def _create_mode_gate(path: str, parent, create: bool, batch_key) -> None:
+    """create-mode preconditions (FR3): not combined with batch params;
+    a missing file admits only parent='root'; an existing file validates
+    normally. Absent create keeps the fail-loud missing-file behavior."""
+    if create and batch_key is not None:
+        raise ValueError(
+            "create is not combined with batch params -- the realistic "
+            "creation case is a single first element; drop one")
+    if not create:
+        _require_file(path)
+        _validate_parent(path, parent)
+        return
+    if not os.path.exists(path) and parent != "root":
+        raise ValueError(
+            "create mode: parent must be 'root' -- the file is new and can "
+            "hold no other element yet")
+    if os.path.exists(path):
+        _validate_parent(path, parent)
+
+
 def _validate_parent(path: str, parent) -> None:
     """Parent model (ruled 2026-12-23): 'root', a bullet (ListItem) uuid
     (nesting), or a heading uuid (section placement -- a derived range,
@@ -587,7 +615,8 @@ def _run_batched(path, op_name, op_kwargs, batch_key, batch_index, batch_total):
 def md_append(path: str, parent: str, element: str, content: str,
               level: Optional[int] = None, sibling: Optional[str] = None,
               batch_key: Optional[str] = None, batch_index: Optional[int] = None,
-              batch_total: Optional[int] = None) -> str:
+              batch_total: Optional[int] = None,
+              create: bool = False) -> str:
     """Append a new element as the LAST child of `parent`; returns the minted uuid.
 
     path: absolute path to an existing markdown file.
@@ -628,10 +657,20 @@ def md_append(path: str, parent: str, element: str, content: str,
       timeout (default 15s, env UUID_MD_BATCH_TIMEOUT), applying nothing.
       Issue the calls in ONE block -- a serializing client will hit the
       timeout. Other mutating tools take the same params.
+    create: bool = False -- CREATE-IF-MISSING key (user ruling 2026-12-29,
+      FR3). Absent (default): the current fail-loud behavior -- a missing
+      file is an error, never silently created. create=True + file missing:
+      mint an empty file at the path (parent directory must already exist --
+      no hidden mkdir), then apply the mutation; if the mutation fails, the
+      just-minted file is rolled back (all-or-nothing). create=True + file
+      exists: proceed with the mutation. NOT combined with batch params.
+      Response shape in create mode is JSON with the markers baked in:
+      {"created": bool, "uuid": str, "SHA512": str} -- `created` says which
+      mode fired, `SHA512` is the file's post-write digest. With create
+      absent, the response is the bare uuid (the markers are omitted).
     """
     _check_content(content)
-    _require_file(path)
-    _validate_parent(path, parent)
+    _create_mode_gate(path, parent, create, batch_key)
     _check_batch_params(batch_key, batch_index, batch_total)
     attrs = {} if level is None else {"level": level}
     if batch_key is not None:
@@ -641,7 +680,12 @@ def md_append(path: str, parent: str, element: str, content: str,
              "position": "last", "sibling": sibling, **attrs},
             batch_key, batch_index, batch_total)
     doc = MarkoDoc(path)
-    return doc.append(parent, element, content, sibling=sibling, **attrs)
+    result = doc.append(parent, element, content, sibling=sibling,
+                        create=create, **attrs)
+    if create:
+        return json.dumps({"created": doc.last_created, "uuid": result,
+                           "SHA512": _file_sha512(path)})
+    return result
 
 
 @server.tool()
@@ -649,7 +693,8 @@ def md_append(path: str, parent: str, element: str, content: str,
 def md_insert(path: str, parent: str, element: str, content: str,
               level: Optional[int] = None, sibling: Optional[str] = None,
               batch_key: Optional[str] = None, batch_index: Optional[int] = None,
-              batch_total: Optional[int] = None) -> str:
+              batch_total: Optional[int] = None,
+              create: bool = False) -> str:
     """Insert a new element as the FIRST / immediate child of `parent`; returns
     the minted uuid. Same contract as md_append (path/parent/element/content/
     level/sibling).
@@ -668,10 +713,11 @@ def md_insert(path: str, parent: str, element: str, content: str,
 
     batch_key / batch_index / batch_total: same ordered-batch params as
     md_append (see its docstring for the full contract).
+    create: same create-if-missing key as md_append (see its docstring);
+      create-mode response: {"created": bool, "uuid": str, "SHA512": str}.
     """
     _check_content(content)
-    _require_file(path)
-    _validate_parent(path, parent)
+    _create_mode_gate(path, parent, create, batch_key)
     _check_batch_params(batch_key, batch_index, batch_total)
     attrs = {} if level is None else {"level": level}
     if batch_key is not None:
@@ -681,23 +727,34 @@ def md_insert(path: str, parent: str, element: str, content: str,
              "position": "first", "sibling": sibling, **attrs},
             batch_key, batch_index, batch_total)
     doc = MarkoDoc(path)
-    return doc.insert(parent, element, content, sibling=sibling, **attrs)
+    result = doc.insert(parent, element, content, sibling=sibling,
+                        create=create, **attrs)
+    if create:
+        return json.dumps({"created": doc.last_created, "uuid": result,
+                           "SHA512": _file_sha512(path)})
+    return result
 
 
 @server.tool()
 @wrap_errors
 def md_edit(path: str, uuid: str, content: str, level: Optional[int] = None,
             batch_key: Optional[str] = None, batch_index: Optional[int] = None,
-            batch_total: Optional[int] = None) -> str:
+            batch_total: Optional[int] = None,
+            create: bool = False) -> str:
     """Edit an element's content, keeping its uuid marker; returns the new
     clean content. A bullet edit replaces only the bullet's OWN text (nested
     sub-bullets survive). Headings may re-give `level` (default keeps it).
 
     batch_key / batch_index / batch_total: same ordered-batch params as
     md_append (see its docstring for the full contract).
+    create: same create-if-missing key as md_append (see its docstring);
+      create-mode response: {"created": bool, "content": str, "SHA512": str}.
+      On a just-minted (empty) file the uuid cannot resolve: the mutation
+      fails, the minted file is rolled back, and the error propagates --
+      uniform coverage, honest fail-closed.
     """
     _check_content(content)
-    _require_file(path)
+    _create_mode_gate(path, "root", create, batch_key)
     _check_batch_params(batch_key, batch_index, batch_total)
     attrs = {} if level is None else {"level": level}
     if batch_key is not None:
@@ -706,14 +763,19 @@ def md_edit(path: str, uuid: str, content: str, level: Optional[int] = None,
             {"uuid": uuid, "content": content, **attrs},
             batch_key, batch_index, batch_total)
     doc = MarkoDoc(path)
-    return doc.edit(uuid, content, **attrs)
+    result = doc.edit(uuid, content, create=create, **attrs)
+    if create:
+        return json.dumps({"created": doc.last_created, "content": result,
+                           "SHA512": _file_sha512(path)})
+    return result
 
 
 @server.tool()
 @wrap_errors
 def md_delete(path: str, uuid: str,
               batch_key: Optional[str] = None, batch_index: Optional[int] = None,
-              batch_total: Optional[int] = None) -> str:
+              batch_total: Optional[int] = None,
+              create: bool = False) -> str:
     """Delete an element by uuid; returns the deleted element's clean content.
     A bullet delete removes its WHOLE SUBTREE (outliner convention); an emptied
     List is cleaned up. The scope is exactly the addressed element -- nothing
@@ -721,15 +783,23 @@ def md_delete(path: str, uuid: str,
 
     batch_key / batch_index / batch_total: same ordered-batch params as
     md_append (see its docstring for the full contract).
+    create: same create-if-missing key as md_append (see its docstring);
+      create-mode response: {"created": bool, "content": str, "SHA512": str}.
+      On a just-minted (empty) file the uuid cannot resolve: the mutation
+      fails, the minted file is rolled back, and the error propagates.
     """
-    _require_file(path)
+    _create_mode_gate(path, "root", create, batch_key)
     _check_batch_params(batch_key, batch_index, batch_total)
     if batch_key is not None:
         return _run_batched(
             path, "_delete_impl", {"uuid": uuid},
             batch_key, batch_index, batch_total)
     doc = MarkoDoc(path)
-    return doc.delete(uuid)
+    result = doc.delete(uuid, create=create)
+    if create:
+        return json.dumps({"created": doc.last_created, "content": result,
+                           "SHA512": _file_sha512(path)})
+    return result
 
 
 @server.tool()
@@ -737,7 +807,8 @@ def md_delete(path: str, uuid: str,
 def md_append_tree(path: str, nodes: list, parent: str = "root",
                    batch_key: Optional[str] = None,
                    batch_index: Optional[int] = None,
-                   batch_total: Optional[int] = None) -> str:
+                   batch_total: Optional[int] = None,
+                   create: bool = False) -> str:
     """Append a whole element tree in ONE atomic call, using transient x-refs.
 
     nodes: list of objects, each with:
@@ -769,8 +840,11 @@ def md_append_tree(path: str, nodes: list, parent: str = "root",
 
     batch_key / batch_index / batch_total: same ordered-batch params as
     md_append (see its docstring for the full contract).
+    create: same create-if-missing key as md_append (see its docstring);
+      create-mode response: {"created": bool, "nodes": {ref: uuid},
+      "SHA512": str}.
     """
-    _require_file(path)
+    _create_mode_gate(path, parent, create, batch_key)
     _check_batch_params(batch_key, batch_index, batch_total)
     if batch_key is not None:
         result = _run_batched(
@@ -778,7 +852,10 @@ def md_append_tree(path: str, nodes: list, parent: str = "root",
             batch_key, batch_index, batch_total)
         return json.dumps(result, indent=2)
     doc = MarkoDoc(path)
-    result = doc.append_tree(parent, nodes)
+    result = doc.append_tree(parent, nodes, create=create)
+    if create:
+        return json.dumps({"created": doc.last_created, "nodes": result,
+                           "SHA512": _file_sha512(path)}, indent=2)
     return json.dumps(result, indent=2)
 
 

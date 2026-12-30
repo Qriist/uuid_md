@@ -199,6 +199,16 @@ def _read_lf(path: str, what: str = "file") -> str:
     return text
 
 
+def _check_parent_dir(path: str) -> None:
+    """Create-if-missing is file-level only: the parent directory must
+    already exist (no hidden mkdir -- user ruling 2026-12-29)."""
+    d = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(d):
+        raise ValueError(
+            f"parent directory does not exist: {d} -- create is file-level "
+            f"only; no hidden directory creation")
+
+
 def _atomic_write(path: str, text: str) -> None:
     """Atomic write: temp file in the same directory, fsync, then
     os.replace. A failed or interrupted write never truncates the target
@@ -348,6 +358,30 @@ class MarkoDoc:
     def __init__(self, path: str):
         self.path = path
         self._load_stamp = None  # (mtime_ns, size) sampled at load; see _save
+        self.last_created = False  # True iff the most recent create-mode call minted the file
+
+    # ---- create-if-missing (user ruling 2026-12-29, FR3) ----
+    def _create_if_missing(self) -> bool:
+        """Create an empty file at the path if it does not exist. The empty
+        file is the canonical minted state (zero bytes: parses clean, passes
+        the supported-subset guard). Parent dir must exist (no hidden mkdir).
+        Returns True iff THIS call minted the file."""
+        if os.path.exists(self.path):
+            return False
+        _check_parent_dir(self.path)
+        _atomic_write(self.path, "")
+        self.last_created = True
+        return True
+
+    def _rollback_created(self) -> None:
+        """Undo a create when the mutation that rode it failed: the file was
+        minted by THIS call, so removing it loses no user data (all-or-
+        nothing)."""
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+        self.last_created = False
 
     # ---- io (read-before-write: build full text, then write) ----
     def _load(self) -> str:
@@ -444,19 +478,29 @@ class MarkoDoc:
         return lst, item
 
     # ---- the two core verbs ----
-    def insert(self, parent, element, content, sibling=None, **attrs) -> str:
+    def insert(self, parent, element, content, sibling=None, create=False,
+               **attrs) -> str:
         return self._mutate(parent, element, content, position="first",
-                            sibling=sibling, **attrs)
+                            sibling=sibling, create=create, **attrs)
 
-    def append(self, parent, element, content, sibling=None, **attrs) -> str:
+    def append(self, parent, element, content, sibling=None, create=False,
+               **attrs) -> str:
         return self._mutate(parent, element, content, position="last",
-                            sibling=sibling, **attrs)
+                            sibling=sibling, create=create, **attrs)
 
-    def edit(self, uuid: str, content: str, **attrs):
+    def edit(self, uuid: str, content: str, create=False, **attrs):
         """Public entry: holds the file lock across the whole mutation
-        (issue 3: concurrent same-file ops serialize)."""
+        (issue 3: concurrent same-file ops serialize). create=True: mint an
+        empty file at the path first if it is missing (FR3); on failure the
+        just-minted file is rolled back."""
         with _file_lock(self.path):
-            return self._edit_impl(uuid, content, **attrs)
+            created = self._create_if_missing() if create else False
+            try:
+                return self._edit_impl(uuid, content, **attrs)
+            except BaseException:
+                if created:
+                    self._rollback_created()
+                raise
 
     def _edit_impl(self, uuid: str, content: str, preloaded=None, save=True, **attrs):
         """Replace an element's content, keeping its uuid marker.
@@ -492,11 +536,19 @@ class MarkoDoc:
             self._save(self._emit(doc))
         return content
 
-    def delete(self, uuid: str):
+    def delete(self, uuid: str, create=False):
         """Public entry: holds the file lock across the whole mutation
-        (issue 3: concurrent same-file ops serialize)."""
+        (issue 3: concurrent same-file ops serialize). create=True: mint an
+        empty file at the path first if it is missing (FR3); on failure the
+        just-minted file is rolled back."""
         with _file_lock(self.path):
-            return self._delete_impl(uuid)
+            created = self._create_if_missing() if create else False
+            try:
+                return self._delete_impl(uuid)
+            except BaseException:
+                if created:
+                    self._rollback_created()
+                raise
 
     def _delete_impl(self, uuid: str, preloaded=None, save=True):
         """Delete an element by uuid. Deleting a bullet removes its whole
@@ -537,11 +589,19 @@ class MarkoDoc:
             self._save(self._emit(doc))
         return content
 
-    def append_tree(self, parent, nodes) -> dict:
+    def append_tree(self, parent, nodes, create=False) -> dict:
         """Public entry: holds the file lock across the whole mutation
-        (issue 3: concurrent same-file ops serialize)."""
+        (issue 3: concurrent same-file ops serialize). create=True: mint an
+        empty file at the path first if it is missing (FR3); on failure the
+        just-minted file is rolled back."""
         with _file_lock(self.path):
-            return self._append_tree_impl(parent, nodes)
+            created = self._create_if_missing() if create else False
+            try:
+                return self._append_tree_impl(parent, nodes)
+            except BaseException:
+                if created:
+                    self._rollback_created()
+                raise
 
     def _append_tree_impl(self, parent, nodes, preloaded=None, save=True) -> dict:
         """Build a whole element tree in ONE parse/mutate/render/save cycle.
@@ -771,12 +831,21 @@ class MarkoDoc:
             self._save(self._emit(doc))
         return {ref: ref_map[ref][1] for ref in order}
 
-    def _mutate(self, parent, element, content, position, sibling=None, **attrs) -> str:
+    def _mutate(self, parent, element, content, position, sibling=None,
+                create=False, **attrs) -> str:
         """Public entry: holds the file lock across the whole mutation
-        (issue 3: concurrent same-file ops serialize)."""
+        (issue 3: concurrent same-file ops serialize). create=True: mint an
+        empty file at the path first if it is missing (FR3); on failure the
+        just-minted file is rolled back."""
         with _file_lock(self.path):
-            return self._mutate_impl(parent, element, content, position,
-                                     sibling=sibling, **attrs)
+            created = self._create_if_missing() if create else False
+            try:
+                return self._mutate_impl(parent, element, content, position,
+                                         sibling=sibling, **attrs)
+            except BaseException:
+                if created:
+                    self._rollback_created()
+                raise
 
     def _mutate_impl(self, parent, element, content, position, sibling=None,
                      preloaded=None, save=True, **attrs) -> str:
