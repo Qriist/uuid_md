@@ -1033,6 +1033,21 @@ def md_export(path: str, target: str) -> str:
     return json.dumps(result, indent=2)
 
 
+# ---------- schema hardening (user ruling 2026-12-30) ----------
+# md_ping takes no parameters; the auto-generated schema
+# {"properties": {}, "type": "object"} leaves extra keys unconstrained --
+# close it with additionalProperties: false. The edit rides the registered
+# Tool's `parameters` field: MCPServer.list_tools reads it verbatim
+# (mcp 2.x exposes no schema-override knob on the decorator).
+_ping_tool = server._tool_manager._tools.get("md_ping")
+if _ping_tool is None:
+    raise RuntimeError(
+        "schema hardening: md_ping is not registered -- the tool surface "
+        "changed; update or remove this block")
+_ping_tool.parameters = dict(_ping_tool.parameters,
+                             additionalProperties=False)
+
+
 def main() -> None:
     """Entry point: run the stdio server. Supports both
     `python -m uuid_md.mcp_server` and the `uuid-md-mcp` console script."""
