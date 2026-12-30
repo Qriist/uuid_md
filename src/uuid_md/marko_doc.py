@@ -148,6 +148,22 @@ def _norm_inline(s: str) -> str:
 
 _UUID_SHAPE = re.compile(_UUID36)
 
+
+def _require_uuid_shape(uuid, what: str = "uuid") -> None:
+    """Fail closed on a malformed uuid BEFORE any lookup, so the two failure
+    modes a caller must tell apart stay distinct:
+      - malformed (this ValueError): the address is not even a well-formed
+        uuid, regardless of file contents;
+      - absent (the KeyError the lookups raise): a well-formed uuid that no
+        element in the file carries.
+    Without this gate both collapse to 'not found', because a lookup just
+    string-searches for ^[<uuid>] and a malformed string is simply absent."""
+    if not isinstance(uuid, str) or not _UUID_SHAPE.fullmatch(uuid):
+        raise ValueError(
+            f"malformed {what}: {uuid!r} -- expected the 8-4-4-4-12 hex uuid "
+            f"shape")
+
+
 _UNSUPPORTED_BLOCKS = frozenset({
     "CodeBlock", "FencedCode", "Quote", "ThematicBreak", "HTMLBlock", "LinkRefDef",
 })
@@ -2002,6 +2018,7 @@ def _find_with_ancestors(text: str, doc, uuid: str):
     with the ^[uuid] marker. `ancestors` is the list of ancestor nodes, root
     first, so ancestors[-1] is the direct parent. Excludes nested children (a
     parent bullet does not 'own' a marker that lives in its nested sub-bullet)."""
+    _require_uuid_shape(uuid)
     mark = f"^[{uuid}]"
     n = text.count(mark)
     if n > 1:

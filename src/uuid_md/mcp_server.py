@@ -37,7 +37,8 @@ from mcp.server.mcpserver.tools.base import ToolError
 
 from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
                                _find_owner, convert_markdown, export_clean,
-                               clone_element, clone_skeleton, list_sections)
+                               clone_element, clone_skeleton, list_sections,
+                               _require_uuid_shape)
 from uuid_md.uuid7 import new_uuid7
 
 _UUID_RE = re.compile(r"\^\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]")
@@ -176,6 +177,7 @@ def md_list_bullets(path: str, section: Optional[str] = None) -> str:
 
     target_level = None
     if section is not None:
+        _require_uuid_shape(section, "section heading uuid")
         for ch in doc.children:
             if isinstance(ch, BlockElement) and ch.get_type() in ("Heading", "SetextHeading"):
                 s, e = ch.source_span
