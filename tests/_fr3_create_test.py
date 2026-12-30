@@ -36,11 +36,10 @@ def sha512_of(path):
 
 # --- 1. absent create: missing file still fails loud ---
 p = fresh("absent.md")
-try:
-    srv.md_append(p, "root", "bullet", "no create")
-    check("absent create: missing file fails loud", False, "no raise")
-except Exception as e:
-    check("absent create: missing file fails loud", "no such file" in str(e), str(e))
+res = srv.md_append(p, "root", "bullet", "no create")
+check("absent create: missing file fails loud",
+      getattr(res, "is_error", False) and "no such file" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 2. create=True + missing: mint, mutate, JSON markers ---
 p = fresh("mint.md")
@@ -65,40 +64,33 @@ check("create absent: bare uuid response", len(out3) == 36 and out3 != out, out3
 
 # --- 5. parent dir missing: fail loud, no hidden mkdir ---
 p_missing_dir = os.path.join(tmp, "no_such_dir", "x.md")
-try:
-    srv.md_append(p_missing_dir, "root", "bullet", "x", create=True)
-    check("missing parent dir refused", False, "no raise")
-except Exception as e:
-    check("missing parent dir refused", "parent directory does not exist" in str(e), str(e))
+res = srv.md_append(p_missing_dir, "root", "bullet", "x", create=True)
+check("missing parent dir refused",
+      getattr(res, "is_error", False) and "parent directory does not exist" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 6. create mode + non-root parent on a new file: refused ---
 p = fresh("gate.md")
-try:
-    srv.md_append(p, "00000000-0000-7000-8000-000000000000", "bullet", "x", create=True)
-    check("create mode non-root parent on new file refused", False, "no raise")
-except Exception as e:
-    check("create mode non-root parent on new file refused",
-          "must be 'root'" in str(e), str(e))
+res = srv.md_append(p, "00000000-0000-7000-8000-000000000000", "bullet", "x", create=True)
+check("create mode non-root parent on new file refused",
+      getattr(res, "is_error", False) and "must be 'root'" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 7. rollback: mutation failure on a just-minted file removes it ---
 p = fresh("rollback.md")
-try:
-    srv.md_edit(p, "00000000-0000-7000-8000-000000000000", "nope", create=True)
-    check("rollback: edit failure raises", False, "no raise")
-except Exception:
-    check("rollback: edit failure raises", True)
-    check("rollback: just-minted file removed", not os.path.exists(p))
+res = srv.md_edit(p, "00000000-0000-7000-8000-000000000000", "nope", create=True)
+check("rollback: edit failure raises", getattr(res, "is_error", False))
+check("rollback: just-minted file removed", not os.path.exists(p))
 
 # --- 8. create + batch params: refused ---
 p = fresh("batchgate.md")
 io.open(p, "w", newline="").write("# x\n")
-try:
-    srv.md_append(p, "root", "bullet", "x", create=True,
-                  batch_key="01888888-0000-7000-8000-000000000001",
-                  batch_index=0, batch_total=1)
-    check("create + batch refused", False, "no raise")
-except Exception as e:
-    check("create + batch refused", "not combined" in str(e), str(e))
+res = srv.md_append(p, "root", "bullet", "x", create=True,
+                    batch_key="01888888-0000-7000-8000-000000000001",
+                    batch_index=0, batch_total=1)
+check("create + batch refused",
+      getattr(res, "is_error", False) and "not combined" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 9. all five verbs: create mode on an existing file, markers correct ---
 p = fresh("five.md")

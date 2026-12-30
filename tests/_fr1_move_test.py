@@ -83,16 +83,14 @@ p = fresh("cycle.md")
 io.open(p, "w", newline="").close()
 P = srv.md_append(p, "root", "bullet", "P")
 K = srv.md_append(p, P, "bullet", "K")
-try:
-    srv.md_move(p, P, K)
-    check("cycle: move under own child refused", False, "no raise")
-except Exception as e:
-    check("cycle: move under own child refused", "cycle" in str(e), str(e))
-try:
-    srv.md_move(p, P, P)
-    check("cycle: move under itself refused", False, "no raise")
-except Exception as e:
-    check("cycle: move under itself refused", "cycle" in str(e), str(e))
+res = srv.md_move(p, P, K)
+check("cycle: move under own child refused",
+      getattr(res, "is_error", False) and "cycle" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
+res = srv.md_move(p, P, P)
+check("cycle: move under itself refused",
+      getattr(res, "is_error", False) and "cycle" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 5. heading move carries its section range ---
 p = fresh("heading.md")
@@ -118,11 +116,10 @@ p = fresh("hbullet.md")
 io.open(p, "w", newline="").close()
 hA = srv.md_append(p, "root", "heading", "A", level=2)
 P = srv.md_append(p, "root", "bullet", "P")
-try:
-    srv.md_move(p, hA, P)
-    check("heading under bullet refused", False, "no raise")
-except Exception as e:
-    check("heading under bullet refused", "cannot nest under a bullet" in str(e), str(e))
+res = srv.md_move(p, hA, P)
+check("heading under bullet refused",
+      getattr(res, "is_error", False) and "cannot nest under a bullet" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 7. bullet move into a section (heading to_parent) ---
 p = fresh("tosec.md")
@@ -153,11 +150,10 @@ check("batch move: noop=false", res["noop"] is False)
 p = fresh("para.md")
 io.open(p, "w", newline="").close()
 par = srv.md_append(p, "root", "paragraph", "a paragraph")
-try:
-    srv.md_move(p, par, "root")
-    check("paragraph move refused", False, "no raise")
-except Exception as e:
-    check("paragraph move refused", "paragraphs are leaves" in str(e), str(e))
+res = srv.md_move(p, par, "root")
+check("paragraph move refused",
+      getattr(res, "is_error", False) and "paragraphs are leaves" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 10. nested bullet re-parent (depth correction -- the report's use case) ---
 p = fresh("depth.md")

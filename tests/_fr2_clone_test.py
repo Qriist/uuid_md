@@ -119,24 +119,20 @@ check("create clone: dest minted + content", os.path.exists(dst) and "mint targe
 check("create clone: digests equal", res["source_sha512"] == res["dest_sha512"])
 
 # --- 7. missing dest without create: fail loud ---
-try:
-    srv.md_clone(src, P, os.path.join(tmp, "nope.md"))
-    check("missing dest without create refused", False, "no raise")
-except Exception as e:
-    check("missing dest without create refused", "no such file" in str(e), str(e))
+res = srv.md_clone(src, P, os.path.join(tmp, "nope.md"))
+check("missing dest without create refused",
+      getattr(res, "is_error", False) and "no such file" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 8. rollback: failed clone removes a just-minted dest ---
 src = fresh("src_r.md")
 P = srv.md_append(src, "root", "bullet", "rb")
 dst = os.path.join(tmp, "rollback_dest.md")
-try:
-    # dest_parent = nonexistent uuid -> append_tree fails -> rollback
-    srv.md_clone(src, P, dst, create=True,
-                 dest_parent="00000000-0000-7000-8000-000000000000")
-    check("rollback: failure raises", False, "no raise")
-except Exception:
-    check("rollback: failure raises", True)
-    check("rollback: just-minted dest removed", not os.path.exists(dst))
+# dest_parent = nonexistent uuid -> append_tree fails -> rollback
+res = srv.md_clone(src, P, dst, create=True,
+                  dest_parent="00000000-0000-7000-8000-000000000000")
+check("rollback: failure raises", getattr(res, "is_error", False))
+check("rollback: just-minted dest removed", not os.path.exists(dst))
 
 # --- 9. same-file clone does not deadlock (dual-lock dedupe) ---
 src = fresh("src_d.md")
@@ -151,11 +147,10 @@ except Exception as e:
 src = fresh("src_p.md")
 dst = fresh("dst_p.md")
 par = srv.md_append(src, "root", "paragraph", "a paragraph")
-try:
-    srv.md_clone(src, par, dst)
-    check("paragraph clone refused", False, "no raise")
-except Exception as e:
-    check("paragraph clone refused", "cannot clone element type" in str(e), str(e))
+res = srv.md_clone(src, par, dst)
+check("paragraph clone refused",
+      getattr(res, "is_error", False) and "cannot clone element type" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 print()
 if failures:

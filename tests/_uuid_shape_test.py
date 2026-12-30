@@ -90,36 +90,47 @@ try:
 finally:
     os.remove(path)
 
-# ---------- server level (mcp_server): message-level distinction ----------
-# wrap_errors flattens ValueError/KeyError into ToolError, so the caller sees
-# the difference in the MESSAGE, not the type. Covers md_get (chokepoint via
-# the server) and md_list_bullets section (the separately-resolved path).
+# ---------- server level (mcp_server): structured error results ----------
+# wrap_errors now RETURNS an isError CallToolResult -- a clean message plus a
+# structuredContent code -- instead of raising, so the caller distinguishes the
+# failure mode by the code (data to branch on) and the message. Covers md_get
+# (the chokepoint via the server) and md_list_bullets section (the
+# separately-resolved path).
 import uuid_md.mcp_server as srv
 
 path2 = fresh(f"## ^[{REAL}] Section\n\n- ^[01a2c647-9955-7bae-a62a-02c0dbdcd0b5] bullet\n")
 try:
-    def msg(fn):
-        try:
-            fn()
-        except Exception as e:
-            return str(e)
-        return "(no exception)"
+    def err(fn):
+        """Call fn; if it returns an isError CallToolResult, return
+        (code, message); else (None, the returned value)."""
+        res = fn()
+        if hasattr(res, "is_error") and res.is_error:
+            code = (res.structured_content or {}).get("code")
+            text = res.content[0].text if res.content else ""
+            return code, text
+        return None, res
 
-    m = msg(lambda: srv.md_get(path2, BAD))
+    code, m = err(lambda: srv.md_get(path2, BAD))
+    check("md_get malformed -> code 'malformed_uuid'", code == "malformed_uuid", str(code))
     check("md_get malformed -> 'malformed' in message", "malformed" in m, m)
-    m = msg(lambda: srv.md_get(path2, ABSENT))
+
+    code, m = err(lambda: srv.md_get(path2, ABSENT))
+    check("md_get absent -> code 'not_found'", code == "not_found", str(code))
     check("md_get absent -> 'not found' in message", "not found" in m, m)
 
-    m = msg(lambda: srv.md_list_bullets(path2, section=BAD))
-    check("md_list_bullets malformed section -> 'malformed'", "malformed" in m, m)
-    check("md_list_bullets malformed section names the role",
-          "section" in m, m)
-    m = msg(lambda: srv.md_list_bullets(path2, section=ABSENT))
-    check("md_list_bullets absent section -> 'not found'", "not found" in m, m)
+    code, m = err(lambda: srv.md_list_bullets(path2, section=BAD))
+    check("md_list_bullets malformed section -> code 'malformed_uuid'",
+          code == "malformed_uuid", str(code))
+    check("md_list_bullets malformed section names the role", "section" in m, m)
 
-    # no regression: a real section still lists
-    listing = srv.md_list_bullets(path2, section=REAL)
-    check("md_list_bullets real section still works", "bullet" in listing, listing)
+    code, m = err(lambda: srv.md_list_bullets(path2, section=ABSENT))
+    check("md_list_bullets absent section -> code 'not_found'", code == "not_found", str(code))
+    check("md_list_bullets absent section -> 'not found' in message", "not found" in m, m)
+
+    # no regression: a real section still lists (a plain string, not an error)
+    code, listing = err(lambda: srv.md_list_bullets(path2, section=REAL))
+    check("md_list_bullets real section still works",
+          code is None and "bullet" in listing, str(listing))
 finally:
     os.remove(path2)
 

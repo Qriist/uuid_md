@@ -94,25 +94,22 @@ dt4 = io.open(dst4, encoding="utf-8").read()
 check("marker-less: minted in remint mode too", len(set(UUID_RE.findall(dt4))) == 2)
 
 # --- 5. existing destination: auto-fail ---
-try:
-    srv.md_clone_skeleton(src, dst)  # dst exists from test 1
-    check("existing dest: auto-fail", False, "no raise")
-except Exception as e:
-    check("existing dest: auto-fail", "destination exists" in str(e), str(e))
+res = srv.md_clone_skeleton(src, dst)  # dst exists from test 1
+check("existing dest: auto-fail",
+      getattr(res, "is_error", False) and "destination exists" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 6. missing source: fail loud ---
-try:
-    srv.md_clone_skeleton(os.path.join(tmp, "nope.md"), dest("dst6.md"))
-    check("missing source: fail loud", False, "no raise")
-except Exception as e:
-    check("missing source: fail loud", "no such file" in str(e), str(e))
+res = srv.md_clone_skeleton(os.path.join(tmp, "nope.md"), dest("dst6.md"))
+check("missing source: fail loud",
+      getattr(res, "is_error", False) and "no such file" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 7. missing parent dir: fail loud ---
-try:
-    srv.md_clone_skeleton(src, os.path.join(tmp, "no_dir", "x.md"))
-    check("missing parent dir: fail loud", False, "no raise")
-except Exception as e:
-    check("missing parent dir: fail loud", "parent directory" in str(e), str(e))
+res = srv.md_clone_skeleton(src, os.path.join(tmp, "no_dir", "x.md"))
+check("missing parent dir: fail loud",
+      getattr(res, "is_error", False) and "parent directory" in res.content[0].text,
+      res.content[0].text if hasattr(res, "content") else repr(res))
 
 # --- 8. empty source: file created + empty-listing marker ---
 src5 = fresh("src_empty.md")
@@ -137,12 +134,9 @@ dupe = "01888888-0000-7000-8000-0000000000ff"
 io.open(src7, "w", encoding="utf-8", newline="").write(
     f"# ^[{dupe}] First\n\n## ^[{dupe}] Duplicate marker\n")
 dst7 = dest("dst_dup.md")
-try:
-    srv.md_clone_skeleton(src7, dst7)
-    check("rollback: duplicate-marker source raises", False, "no raise")
-except Exception:
-    check("rollback: duplicate-marker source raises", True)
-    check("rollback: just-minted dest removed", not os.path.exists(dst7))
+res = srv.md_clone_skeleton(src7, dst7)
+check("rollback: duplicate-marker source raises", getattr(res, "is_error", False))
+check("rollback: just-minted dest removed", not os.path.exists(dst7))
 
 # --- 11. new file's handles are chainable ---
 listing_of_new = srv.md_list_bullets(dst)  # no bullets -> marker

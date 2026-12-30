@@ -33,7 +33,7 @@ from typing import Optional
 import marko
 from marko.block import BlockElement
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.tools.base import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
                                _find_owner, convert_markdown, export_clean,
@@ -103,17 +103,64 @@ def _uuid_of(content_raw: str):
 
 
 def wrap_errors(fn):
-    """Fail closed with a client-readable message: known error classes
-    (FileNotFoundError / ValueError / KeyError) become a ToolError whose text
-    reaches the client cleanly; anything else still crashes loudly (no silent
-    fallback -- raise-never-default applied to the tool surface)."""
+    """Fail closed with clean, code-bearing error results: known error classes
+    (FileNotFoundError / ValueError / KeyError) become an isError CallToolResult
+    carrying a machine-readable code + message; anything else still crashes
+    loudly (no silent fallback -- raise-never-default applied to the tool
+    surface). Returning the result (rather than raising) is what lets the
+    structured code reach the client: mcp passes a returned CallToolResult
+    through verbatim, but flattens a raised exception to bare text."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
         try:
             return fn(*a, **k)
         except (FileNotFoundError, ValueError, KeyError) as e:
-            raise ToolError(f"{type(e).__name__}: {e}") from e
+            return _error_result(e)
     return wrapper
+
+
+# Machine-readable error codes. A typed error's own ``code`` attribute wins;
+# otherwise fall back by exception type. These reach the client as
+# structuredContent.code -- data to branch on, not prose to parse.
+_ERROR_CODES = (
+    (FileNotFoundError, "file_not_found"),
+    (KeyError, "not_found"),
+    (ValueError, "invalid_input"),
+)
+
+
+def _error_code(e) -> str:
+    code = getattr(e, "code", None)
+    if isinstance(code, str) and code:
+        return code
+    for typ, fallback in _ERROR_CODES:
+        if isinstance(e, typ):
+            return fallback
+    return "error"
+
+
+def _error_message(e) -> str:
+    """Clean message for the model to read: no exception class name, and
+    KeyError's str() wraps its single argument in quotes, so take the raw
+    argument."""
+    if isinstance(e, KeyError) and e.args:
+        return str(e.args[0])
+    return str(e)
+
+
+def _error_result(e) -> CallToolResult:
+    """A deliberate, code-bearing tool error: isError with a clean message the
+    model reads, plus a structuredContent code a client can branch on. Built and
+    returned (not raised) so mcp passes the CallToolResult through verbatim --
+    a raised exception would be flattened to text content with no structured
+    field, and prefixed 'Error executing tool', the literal-error surface this
+    replaces."""
+    message = _error_message(e)
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)],
+        structured_content={"code": _error_code(e), "message": message},
+        is_error=True,
+    )
 
 
 # ---------- tools ----------

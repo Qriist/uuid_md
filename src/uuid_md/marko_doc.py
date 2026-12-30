@@ -149,17 +149,25 @@ def _norm_inline(s: str) -> str:
 _UUID_SHAPE = re.compile(_UUID36)
 
 
+class MalformedUuidError(ValueError):
+    """A uuid address that is not even well-formed (wrong shape) -- distinct
+    from a well-formed uuid that is merely absent. Carries a machine-readable
+    ``code`` so a caller can branch on it as data, not prose. Subclasses
+    ValueError, so every existing ``except ValueError`` path is unaffected."""
+    code = "malformed_uuid"
+
+
 def _require_uuid_shape(uuid, what: str = "uuid") -> None:
     """Fail closed on a malformed uuid BEFORE any lookup, so the two failure
     modes a caller must tell apart stay distinct:
-      - malformed (this ValueError): the address is not even a well-formed
-        uuid, regardless of file contents;
+      - malformed (MalformedUuidError, a ValueError): the address is not even
+        a well-formed uuid, regardless of file contents;
       - absent (the KeyError the lookups raise): a well-formed uuid that no
         element in the file carries.
     Without this gate both collapse to 'not found', because a lookup just
     string-searches for ^[<uuid>] and a malformed string is simply absent."""
     if not isinstance(uuid, str) or not _UUID_SHAPE.fullmatch(uuid):
-        raise ValueError(
+        raise MalformedUuidError(
             f"malformed {what}: {uuid!r} -- expected the 8-4-4-4-12 hex uuid "
             f"shape")
 

@@ -26,6 +26,16 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
+def errmsg(res):
+    """The clean message of an error CallToolResult; str(res) otherwise.
+    wrap_errors now RETURNS an isError CallToolResult (clean message + a
+    structuredContent code) instead of raising, so a batch member inspects the
+    returned result rather than catching an exception."""
+    if hasattr(res, "is_error") and res.is_error:
+        return res.content[0].text if res.content else ""
+    return str(res)
+
+
 def fresh():
     p = os.path.join(tmp, f"b{len(os.listdir(tmp))}.md")
     io.open(p, "w", newline="").close()
@@ -78,43 +88,41 @@ errs = {}
 
 
 def member2(i):
-    try:
-        if i == 0:
-            srv.md_append(p2, "root", "bullet", "batch-good-1",
-                          batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=0, batch_total=3)
-        elif i == 1:
-            srv.md_append(p2, "root", "bullet", "batch-bad",
-                          batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=1, batch_total=3)
-        else:
-            # edit a uuid that does not exist -> fails inside the batch
-            srv.md_edit(p2, "00000000-0000-7000-8000-000000000000", "nope",
-                        batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=2, batch_total=3)
-    except Exception as e:
-        errs[i] = e
+    if i == 0:
+        res = srv.md_append(p2, "root", "bullet", "batch-good-1",
+                            batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=0, batch_total=3)
+    elif i == 1:
+        res = srv.md_append(p2, "root", "bullet", "batch-bad",
+                            batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=1, batch_total=3)
+    else:
+        # edit a uuid that does not exist -> fails inside the batch
+        res = srv.md_edit(p2, "00000000-0000-7000-8000-000000000000", "nope",
+                          batch_key="01888888-0000-7000-8000-0000000000a2", batch_index=2, batch_total=3)
+    errs[i] = res
 
 
 th = [threading.Thread(target=member2, args=(i,)) for i in range(3)]
 [t.start() for t in th]
 [t.join() for t in th]
-check("failing batch: all members raised", len(errs) == 3, str({k: str(v) for k, v in errs.items()}))
+check("failing batch: all members got an error result",
+      len(errs) == 3 and all(getattr(r, "is_error", False) for r in errs.values()),
+      str({k: errmsg(v) for k, v in errs.items()}))
 check("failing batch: nothing written (atomic)",
       io.open(p2, encoding="utf-8").read() == before)
 check("failure names the failing op",
-      any("batch op 2" in str(e) for e in errs.values()), str(list(errs.values())))
+      any("batch op 2" in errmsg(v) for v in errs.values()), str(list(errs.values())))
 
 # --- 3. arrival timeout: incomplete batch fails loudly, applies nothing ---
 p3 = fresh()
 MarkoDoc(p3).append("root", "bullet", "preexisting")
 before3 = io.open(p3, encoding="utf-8").read()
 t0 = time.monotonic()
-try:
-    srv.md_append(p3, "root", "bullet", "lonely",
-                  batch_key="01888888-0000-7000-8000-0000000000a3", batch_index=0, batch_total=2)
-    check("incomplete batch raises", False, "no raise")
-except Exception as e:
-    elapsed = time.monotonic() - t0
-    check("incomplete batch raises", "incomplete" in str(e), str(e))
-    check("timeout waited ~the configured timeout", 1.5 <= elapsed <= 4.0, f"{elapsed:.2f}s")
+res = srv.md_append(p3, "root", "bullet", "lonely",
+                    batch_key="01888888-0000-7000-8000-0000000000a3", batch_index=0, batch_total=2)
+elapsed = time.monotonic() - t0
+check("incomplete batch raises",
+      getattr(res, "is_error", False) and "incomplete" in errmsg(res), errmsg(res))
+check("timeout waited ~the configured timeout", 1.5 <= elapsed <= 4.0, f"{elapsed:.2f}s")
 check("incomplete batch: nothing written", io.open(p3, encoding="utf-8").read() == before3)
 # the key is free again after the abort
 srv.md_append(p3, "root", "bullet", "after-abort",
@@ -124,40 +132,33 @@ check("key reusable after abort (total=1 batch)",
 
 # --- 4. param validation ---
 p4 = fresh()
-try:
-    srv.md_append(p4, "root", "bullet", "x", batch_key="k", batch_index=0)
-    check("partial batch params refused", False, "no raise")
-except Exception as e:
-    check("partial batch params refused", "together" in str(e), str(e))
-try:
-    srv.md_append(p4, "root", "bullet", "x",
-                  batch_key="01888888-0000-7000-8000-0000000000a9",
-                  batch_index=5, batch_total=3)
-    check("out-of-range batch_index refused", False, "no raise")
-except Exception as e:
-    check("out-of-range batch_index refused", "batch_index" in str(e), str(e))
+res = srv.md_append(p4, "root", "bullet", "x", batch_key="k", batch_index=0)
+check("partial batch params refused",
+      getattr(res, "is_error", False) and "together" in errmsg(res), errmsg(res))
+res = srv.md_append(p4, "root", "bullet", "x",
+                    batch_key="01888888-0000-7000-8000-0000000000a9",
+                    batch_index=5, batch_total=3)
+check("out-of-range batch_index refused",
+      getattr(res, "is_error", False) and "batch_index" in errmsg(res), errmsg(res))
 
 # duplicate index in-flight: same key, same total, both claim index 0
 errs4 = {}
 
 
 def dup_member(i):
-    try:
-        srv.md_append(p4, "root", "bullet", f"dup-{i}",
-                      batch_key="01888888-0000-7000-8000-0000000000a4", batch_index=0, batch_total=2)
-    except Exception as e:
-        errs4[i] = e
+    errs4[i] = srv.md_append(p4, "root", "bullet", f"dup-{i}",
+                             batch_key="01888888-0000-7000-8000-0000000000a4", batch_index=0, batch_total=2)
 
 
 th = [threading.Thread(target=dup_member, args=(i,)) for i in range(2)]
 [t.start() for t in th]
 [t.join() for t in th]
 check("duplicate batch_index refused",
-      any("already filled" in str(e) for e in errs4.values()),
-      str({k: str(v) for k, v in errs4.items()}))
+      any("already filled" in errmsg(v) for v in errs4.values()),
+      str({k: errmsg(v) for k, v in errs4.items()}))
 check("duplicate-index batch: the lone slot waiter times out",
-      any("incomplete" in str(e) for e in errs4.values()),
-      str({k: str(v) for k, v in errs4.items()}))
+      any("incomplete" in errmsg(v) for v in errs4.values()),
+      str({k: errmsg(v) for k, v in errs4.items()}))
 
 # --- 4b. batch_key pattern: strict UUIDv7 (Qatena) ---
 for bad_key, label in [
@@ -168,12 +169,10 @@ for bad_key, label in [
     ("01888888-0000-7000-8000-00000000000A", "uppercase hex"),
     ("01888888-0000-7000-8000", "truncated"),
 ]:
-    try:
-        srv.md_append(p4, "root", "bullet", "x", batch_key=bad_key,
-                      batch_index=0, batch_total=1)
-        check(f"batch_key pattern refuses {label}", False, "no raise")
-    except Exception as e:
-        check(f"batch_key pattern refuses {label}", "UUIDv7" in str(e), str(e))
+    res = srv.md_append(p4, "root", "bullet", "x", batch_key=bad_key,
+                        batch_index=0, batch_total=1)
+    check(f"batch_key pattern refuses {label}",
+          getattr(res, "is_error", False) and "UUIDv7" in errmsg(res), errmsg(res))
 # a valid strict uuidv7 key passes validation (total=1 completes at once)
 srv.md_append(p4, "root", "bullet", "valid-key",
               batch_key="01888888-0000-7000-8000-0000000000b1",
