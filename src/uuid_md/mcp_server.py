@@ -36,7 +36,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.tools.base import ToolError
 
 from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
-                               _find_owner, convert_markdown, export_clean)
+                               _find_owner, convert_markdown, export_clean,
+                               clone_element)
 from uuid_md.uuid7 import new_uuid7
 
 _UUID_RE = re.compile(r"\^\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]")
@@ -911,6 +912,59 @@ def md_move(path: str, uuid: str, to_parent: str,
         return json.dumps(result, indent=2)
     doc = MarkoDoc(path)
     result = doc.move(uuid, to_parent, sibling=sibling, position=position)
+    return json.dumps(result, indent=2)
+
+
+@server.tool()
+@wrap_errors
+def md_clone(source_path: str, uuid: str, dest_path: str,
+             dest_parent: str = "root", dest_sibling: Optional[str] = None,
+             create: bool = False) -> str:
+    """Byte-faithful element copy (FR2, ruled 2026-12-29): the content bytes
+    are read from the SOURCE file and written to the destination -- they
+    never pass through caller reconstruction, so the transcription drift
+    that agent re-emission carries cannot occur.
+
+    source_path: the uuid_md file holding the element.
+    uuid: the element to clone (bullet or heading).
+    dest_path: destination file. create=False (default): the file must
+      exist (fail loud). create=True: mint an empty file if missing
+      (FR3 semantics: parent dir must exist; rollback on failure).
+    dest_parent: "root", a bullet uuid, or a heading uuid (section) in the
+      DESTINATION.
+    dest_sibling: optional anchor in the destination -- same rules as
+      insert/append (applies to the clone's top node; range/child nodes
+      follow in order).
+
+    Semantics:
+    - bullet: clones WITH its nested subtree; heading: clones its DERIVED
+      SECTION RANGE (no heading-only mode).
+    - UUID policy: the source uuid is PRESERVED when it does not collide in
+      the destination (markers are file-scoped; cross-file references stay
+      resolvable); re-minted on collision. Same-file clones always re-mint.
+    - Both files' locks are held from before any read until after all
+      hashing (deterministic order -- deadlock-proof).
+    - One destination write, all-or-nothing.
+
+    Response (JSON): {"cloned": [uuids in clone order], "source_sha512",
+    "dest_sha512", "content_length"} -- both digests cover the joined clean
+    content (source side / destination read-back); equality verifies the
+    copy without a second manual read.
+    """
+    _require_file(source_path)
+    if not os.path.exists(dest_path):
+        if not create:
+            raise FileNotFoundError(f"no such file: {dest_path}")
+    else:
+        _validate_parent(dest_path, dest_parent)
+    if create and not os.path.exists(dest_path) and dest_parent != "root":
+        raise ValueError(
+            "create mode: dest_parent must be 'root' -- the file is new")
+    if dest_sibling is not None and not os.path.exists(dest_path):
+        raise ValueError("dest_sibling requires an existing destination")
+    result = clone_element(source_path, uuid, dest_path,
+                           dest_parent=dest_parent, dest_sibling=dest_sibling,
+                           create=create)
     return json.dumps(result, indent=2)
 
 

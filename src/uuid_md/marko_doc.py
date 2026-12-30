@@ -49,12 +49,14 @@ refused. append_tree nodes take the same anchor as a `sibling` field
 (xref or uuid).
 """
 import io
+import hashlib
 import os
 import re
 import stat
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 
 import marko
 from marko.block import BlockElement, List
@@ -101,6 +103,27 @@ def _file_lock(path: str):
             lock = threading.RLock()
             _FILE_LOCKS[key] = lock
         return lock
+
+
+@contextmanager
+def _dual_file_lock(path_a: str, path_b: str):
+    """Both files' locks, acquired in a deterministic order (sorted real
+    paths -- deadlock-proof regardless of call direction) and held for the
+    WHOLE operation (user ruling 2026-12-29, FR2: locks BEFORE any read,
+    held until after all hashing). Same path twice -> one lock (re-entrant).
+    """
+    keys = sorted({os.path.realpath(os.path.abspath(path_a)),
+                   os.path.realpath(os.path.abspath(path_b))})
+    acquired = []
+    try:
+        for k in keys:
+            lock = _file_lock(k)
+            lock.acquire()
+            acquired.append(lock)
+        yield
+    finally:
+        for lock in reversed(acquired):
+            lock.release()
 
 
 def _bchildren(el):
@@ -350,6 +373,207 @@ def export_clean(path: str, target: str) -> dict:
     _atomic_write(target, clean)
     return {"source": path, "target": target, "markers_stripped": n,
             "bytes": len(clean.encode("utf-8"))}
+
+
+def _span_content(text: str, el) -> str:
+    """Clean content of a block element (marker stripped, whitespace
+    collapsed) -- the clone digest's unit."""
+    t = el.get_type()
+    if t in ("Heading", "SetextHeading"):
+        s, e = el.source_span
+        return _norm_inline(MARK_RE.sub("", re.sub(r"^#+\s*", "", text[s:e]), count=1))
+    if t == "ListItem":
+        para = next((c for c in _bchildren(el) if c.get_type() == "Paragraph"), None)
+        if para is None or not para.source_span:
+            return ""
+        s, e = para.source_span
+        return _norm_inline(MARK_RE.sub("", text[s:e], count=1))
+    s, e = el.source_span
+    return _norm_inline(MARK_RE.sub("", text[s:e], count=1))
+
+
+def _extract_clone_elements(text: str, doc, owner, ancestors) -> list:
+    """Extract the addressed element as a plain node tree (FR2): the bytes
+    come from the SOURCE file spans -- never through caller reconstruction.
+
+    Bullet: the element + its nested subtree (outliner convention).
+    Heading: the element + its DERIVED SECTION RANGE (linear blocks up to
+    the next same-or-higher-level heading; no heading-only mode -- user
+    ruling 2026-12-29). Each node: {kind, content, level?, uuid, children}.
+    """
+    def uuid_of_span(raw: str):
+        m = MARK_PLAIN_RE.search(raw)
+        return m.group(0)[2:-1] if m else None
+
+    def bullet_node(item):
+        content = _span_content(text, item)
+        s, e = next((c.source_span for c in _bchildren(item)
+                     if c.get_type() == "Paragraph"), (None, None))
+        uuid = uuid_of_span(text[s:e]) if s is not None else None
+        children = []
+        for sub in _bchildren(item):
+            if sub.get_type() == "List":
+                for it in _bchildren(sub):
+                    if it.get_type() == "ListItem":
+                        children.append(bullet_node(it))
+        return {"kind": "bullet", "content": content, "uuid": uuid,
+                "children": children}
+
+    t = owner.get_type()
+    if t == "ListItem":
+        return [bullet_node(owner)]
+    if t in ("Heading", "SetextHeading"):
+        nodes = [{"kind": "heading", "content": _span_content(text, owner),
+                  "level": owner.level, "uuid": uuid_of_span(text[owner.source_span[0]:owner.source_span[1]]),
+                  "children": []}]
+        kids = doc.children
+        hidx = kids.index(owner)
+        level = owner.level
+        end = len(kids)
+        for i in range(hidx + 1, len(kids)):
+            c = kids[i]
+            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= level):
+                end = i
+                break
+        for c in kids[hidx + 1:end]:
+            if not _is_block(c) or c.get_type() == "BlankLine":
+                continue
+            ct = c.get_type()
+            if ct == "ListItem":
+                nodes.append(bullet_node(c))
+            elif ct == "List":
+                # a merged list block: each item is a clone node in order
+                for it in _bchildren(c):
+                    if it.get_type() == "ListItem":
+                        nodes.append(bullet_node(it))
+            elif ct == "Paragraph":
+                nodes.append({"kind": "paragraph",
+                              "content": _span_content(text, c),
+                              "uuid": uuid_of_span(text[c.source_span[0]:c.source_span[1]]),
+                              "children": []})
+            elif ct in ("Heading", "SetextHeading"):
+                nodes.append({"kind": "heading", "content": _span_content(text, c),
+                              "level": c.level,
+                              "uuid": uuid_of_span(text[c.source_span[0]:c.source_span[1]]),
+                              "children": []})
+        return nodes
+    raise ValueError(f"cannot clone element type: {t}")
+
+
+def clone_element(source_path: str, uuid: str, dest_path: str,
+                  dest_parent: str = "root", dest_sibling=None,
+                  create: bool = False) -> dict:
+    """Byte-faithful element copy (FR2, user ruling 2026-12-29): the content
+    bytes are read from the SOURCE file's spans and written to the
+    destination -- they never pass through caller reconstruction (the drift
+    the report documented).
+
+    Lock discipline (ruling): BOTH files' locks are acquired BEFORE any
+    read (deterministic sorted order -- deadlock-proof) and held until
+    AFTER all hashing.
+
+    UUID policy: preserve the source uuid when it does not collide in the
+    destination (markers are file-scoped; cross-file duplication keeps
+    references resolvable); re-mint on collision. A same-file clone always
+    re-mints (the uuid exists in the target by definition).
+
+    Subtree: a bullet clones with its nested children; a heading clones its
+    DERIVED SECTION RANGE (no heading-only mode -- user ruling 2026-12-29).
+
+    Response: {"cloned": [uuids in order], "source_sha512", "dest_sha512",
+    "content_length"} -- the two SHA512 digests cover the joined clean
+    content (source side and destination read-back); equality verifies the
+    copy without a second manual read.
+    """
+    with _dual_file_lock(source_path, dest_path):
+        # ---- source read (under lock) ----
+        src = MarkoDoc(source_path)
+        stext, sdoc = src._load_mut()
+        owner, ancestors = _find_with_ancestors(stext, sdoc, uuid)
+        if owner is None:
+            raise KeyError(f"uuid not found: {uuid}")
+        elements = _extract_clone_elements(stext, sdoc, owner, ancestors)
+
+        # ---- source digest (clean content, joined; under lock) ----
+        def flatten(els):
+            out = []
+            for el in els:
+                out.append(el["content"])
+                out.extend(flatten(el.get("children", [])))
+            return out
+        src_contents = flatten(elements)
+        joined_src = "\n".join(src_contents)
+        source_sha = hashlib.sha512(joined_src.encode("utf-8")).hexdigest()
+
+        # ---- destination (under lock; create-if-missing per FR3) ----
+        created = False
+        if create and not os.path.exists(dest_path):
+            _check_parent_dir(dest_path)
+            _atomic_write(dest_path, "")
+            created = True
+        elif not os.path.exists(dest_path):
+            raise FileNotFoundError(f"no such file: {dest_path}")
+        try:
+            dst = MarkoDoc(dest_path)
+            dtext, ddoc = dst._load_mut()
+            # ---- build the node tree (uuid policy applied per node) ----
+            nodes = []
+            counter = [0]
+
+            def build(el, parent_ref, first):
+                counter[0] += 1
+                ref = f"xCl{counter[0]:05d}"
+                node = {"ref": ref, "element": el["kind"],
+                        "content": el["content"]}
+                if el["kind"] == "heading":
+                    node["level"] = el["level"]
+                u = el.get("uuid")
+                if u and f"^[{u}]" not in dtext:
+                    node["uuid"] = u  # preserve (no collision)
+                node["parent"] = parent_ref
+                if first and dest_sibling is not None:
+                    node["sibling"] = dest_sibling
+                nodes.append(node)
+                for ch in el.get("children", []):
+                    build(ch, ref, False)
+
+            if elements[0]["kind"] == "heading":
+                # section-range clone: flat siblings, each parented to the
+                # destination scope; array order keeps them consecutive
+                for i, el in enumerate(elements):
+                    build(el, dest_parent, i == 0)
+            else:
+                build(elements[0], dest_parent, True)
+
+            result = dst.append_tree(dest_parent, nodes)
+        except BaseException:
+            if created:
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+            raise
+
+        # ---- destination read-back + digest (under lock) ----
+        dtext2 = io.open(dest_path, encoding="utf-8", newline="").read()
+        ddoc2 = marko.parse(dtext2)
+        dest_contents = []
+        # nodes were assigned refs xCl00001.. in build order; result maps
+        # ref -> uuid, so ordered_uuids preserves the clone order
+        ordered_uuids = [result[f"xCl{i:05d}"] for i in range(1, counter[0] + 1)]
+        for u in ordered_uuids:
+            own, _ = _find_with_ancestors(dtext2, ddoc2, u)
+            if own is None:
+                raise ValueError(f"clone read-back: uuid {u} not found in destination")
+            dest_contents.append(_span_content(dtext2, own))
+        joined_dest = "\n".join(dest_contents)
+        dest_sha = hashlib.sha512(joined_dest.encode("utf-8")).hexdigest()
+
+        return {"cloned": ordered_uuids,
+                "source_sha512": source_sha,
+                "dest_sha512": dest_sha,
+                "content_length": len(joined_src)}
 
 
 class MarkoDoc:
@@ -657,6 +881,7 @@ class MarkoDoc:
         ref_map = {}   # ref -> (el, uuid, element, lst)
         order = []
         seen_refs = set()
+        seen_uuids = set()
         for i, node in enumerate(nodes):
             if not isinstance(node, dict):
                 raise ValueError(f"node {i}: must be an object")
@@ -673,6 +898,24 @@ class MarkoDoc:
             if element not in ("heading", "bullet", "paragraph"):
                 raise ValueError(f"node {i} ({ref}): unknown element type {element!r}")
             _check_content(content, f"node {i} ({ref}) content")
+            # optional uuid-preservation field (FR2/md_clone): a caller-
+            # supplied uuid is honored when it is well-formed, absent from
+            # the base text (no duplicate-marker collision), and unused
+            # within this call; otherwise the node mints.
+            want_uuid = node.get("uuid")
+            if want_uuid is not None:
+                if not isinstance(want_uuid, str) or not _UUID_SHAPE.fullmatch(want_uuid):
+                    raise ValueError(
+                        f"node {i} ({ref}): uuid must be a UUID string "
+                        f"(8-4-4-4-12 hex)")
+                if want_uuid in seen_uuids:
+                    raise ValueError(
+                        f"node {i} ({ref}): duplicate uuid {want_uuid} within the call")
+                if f"^[{want_uuid}]" in text:
+                    raise ValueError(
+                        f"node {i} ({ref}): uuid {want_uuid} already present "
+                        f"in the document -- collision")
+                seen_uuids.add(want_uuid)
             level = None
             if element == "heading":
                 level = node.get("level")
@@ -692,7 +935,7 @@ class MarkoDoc:
             else:
                 raise ValueError(
                     f"node {i} ({ref}): parent {nparent!r} is not 'root', a uuid, or an x-ref")
-            uuid = mint()
+            uuid = want_uuid if want_uuid is not None else mint()
             if element == "heading":
                 el = self._build_heading(uuid, content, level)
             elif element == "paragraph":
