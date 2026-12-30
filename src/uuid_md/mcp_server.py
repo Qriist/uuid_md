@@ -37,7 +37,7 @@ from mcp.server.mcpserver.tools.base import ToolError
 
 from uuid_md.marko_doc import (MarkoDoc, MARK_RE, _find_with_ancestors,
                                _find_owner, convert_markdown, export_clean,
-                               clone_element)
+                               clone_element, clone_skeleton, list_sections)
 from uuid_md.uuid7 import new_uuid7
 
 _UUID_RE = re.compile(r"\^\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]")
@@ -152,24 +152,11 @@ def md_list_sections(path: str) -> str:
 
     path: absolute path to the markdown file (relative resolves against the
     server's cwd -- prefer absolute).
+
+    The rendering is shared with md_clone_skeleton's response (marko_doc.
+    list_sections), so the skeleton clone returns literally this format.
     """
-    text = _load_text(path)
-    doc = marko.parse(text)
-    lines = []
-    for ch in doc.children:
-        if not isinstance(ch, BlockElement):
-            continue
-        if ch.get_type() not in ("Heading", "SetextHeading"):
-            continue
-        s, e = ch.source_span
-        raw = text[s:e]
-        uuid = _uuid_of(raw)
-        content = _content_of(text, ch.source_span)
-        indent = "  " * max(0, ch.level - 1)
-        lines.append(f"{indent}[{ch.level}] {uuid or '(no marker)'} {content}")
-    if not lines:
-        return "(no headings found)"
-    return "\n".join(lines)
+    return list_sections(path)
 
 
 @server.tool()
@@ -966,6 +953,37 @@ def md_clone(source_path: str, uuid: str, dest_path: str,
                            dest_parent=dest_parent, dest_sibling=dest_sibling,
                            create=create)
     return json.dumps(result, indent=2)
+
+
+@server.tool()
+@wrap_errors
+def md_clone_skeleton(source_path: str, dest_path: str,
+                      remint: bool = False) -> str:
+    """Clone the HEADING SKELETON of a file into a NEW destination file
+    (user ruling 2026-12-29): headings only -- no bullets, no paragraphs --
+    document order, levels and text preserved.
+
+    source_path: the file whose heading tree is cloned.
+    dest_path: the NEW file. It MUST NOT exist -- auto-fail (this verb
+      creates; it never writes over). The parent directory must already
+      exist (no hidden mkdir).
+    remint: bool = False -- UUID policy. Default PRESERVES the source
+      heading uuids in the new file (a fresh destination has no collision;
+      reference-bearing migrations stay valid across both files).
+      remint=True mints fresh uuids for every heading (fresh-identity
+      mode). Marker-less source headings are minted in BOTH modes.
+
+    Empty source is fine: the (empty) file is created and the response is
+    the empty-listing marker. On failure the just-minted destination is
+    rolled back (all-or-nothing). Both files are locked from before any
+    read until after the response build.
+
+    Response: the md_list_sections format rendered against the NEW file
+    (indent [level] uuid content) -- the uuids shown are the new file's
+    addressing handles, chainable immediately (md_list_bullets section
+    filter, md_get, md_edit all work on them).
+    """
+    return clone_skeleton(source_path, dest_path, remint=remint)
 
 
 @server.tool()

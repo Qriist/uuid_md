@@ -576,6 +576,110 @@ def clone_element(source_path: str, uuid: str, dest_path: str,
                 "content_length": len(joined_src)}
 
 
+def list_sections(path: str) -> str:
+    """The md_list_sections rendering, as a shared function: one line per
+    heading, indented by level -- "[level] uuid text" (clean content,
+    markers stripped). Shared by the md_list_sections tool and
+    clone_skeleton's response, so the skeleton clone's output is literally
+    the listing format rendered against the new file (user ruling
+    2026-12-29)."""
+    text = _read_lf(path)
+    doc = marko.parse(text)
+    lines = []
+    for ch in _bchildren(doc):
+        if ch.get_type() not in ("Heading", "SetextHeading"):
+            continue
+        s, e = ch.source_span
+        raw = text[s:e]
+        m = MARK_PLAIN_RE.search(raw)
+        uuid = m.group(0)[2:-1] if m else None
+        content = _norm_inline(MARK_RE.sub("", re.sub(r"^#+\s*", "", raw), count=1))
+        indent = "  " * max(0, ch.level - 1)
+        lines.append(f"{indent}[{ch.level}] {uuid or '(no marker)'} {content}")
+    if not lines:
+        return "(no headings found)"
+    return "\n".join(lines)
+
+
+def clone_skeleton(source_path: str, dest_path: str,
+                   remint: bool = False) -> str:
+    """Heading-skeleton clone (user ruling 2026-12-29): the heading tree of
+    a source file, cloned into a NEW destination file -- headings only
+    (no bullets, no paragraphs), document order, levels and text preserved.
+
+    - Destination MUST NOT exist: auto-fail (this verb creates; it never
+      writes over -- unlike FR3's create-or-proceed key).
+    - Parent directory must exist (no hidden mkdir; FR3 discipline).
+    - Empty source is fine: the (empty) file is created and the response is
+      the empty-listing marker.
+    - UUID policy: default PRESERVES the source heading uuids (a fresh
+      destination has no collision, so FR2's policy applies uniformly;
+      reference-bearing migrations stay valid across both files).
+      remint=True mints fresh uuids for every heading (fresh-identity
+      mode). Marker-less source headings are minted in BOTH modes (new-file
+      elements mint -- the stability invariant covers existing uuids).
+    - Source guard posture: listing verbs' -- the skeleton only READS
+      heading spans (never re-emits the source), so unsupported blocks in
+      the source do not refuse it.
+    - Lock discipline (FR2 ruling): both files' locks held from before any
+      read until after the response build.
+    - Rollback: a failed write removes the just-minted destination
+      (all-or-nothing; FR3 discipline).
+
+    Response: the md_list_sections format rendered against the NEW file
+    (indent [level] uuid content) -- the uuids shown are the new file's
+    addressing handles, chainable immediately.
+    """
+    with _dual_file_lock(source_path, dest_path):
+        # ---- source read (listing posture: parse, no subset guard) ----
+        if not os.path.exists(source_path):
+            raise FileNotFoundError(f"no such file: {source_path}")
+        stext = _read_lf(source_path, "source")
+        sdoc = marko.parse(stext)
+        headings = []
+        for ch in _bchildren(sdoc):
+            if ch.get_type() not in ("Heading", "SetextHeading"):
+                continue
+            s, e = ch.source_span
+            raw = stext[s:e]
+            m = MARK_PLAIN_RE.search(raw)
+            content = _norm_inline(MARK_RE.sub("", re.sub(r"^#+\s*", "", raw),
+                                             count=1))
+            headings.append({"level": ch.level, "content": content,
+                             "uuid": m.group(0)[2:-1] if m else None})
+
+        # ---- destination: auto-fail if it exists ----
+        if os.path.exists(dest_path):
+            raise ValueError(
+                f"destination exists: {dest_path} -- skeleton clone creates "
+                f"a NEW file (auto-fail); pick another path")
+        _check_parent_dir(dest_path)
+        created = False
+        try:
+            _atomic_write(dest_path, "")
+            created = True
+            dst = MarkoDoc(dest_path)
+            nodes = []
+            for i, h in enumerate(headings):
+                node = {"ref": f"xSk{i:05d}", "element": "heading",
+                        "content": h["content"], "level": h["level"]}
+                if h["uuid"] and not remint:
+                    node["uuid"] = h["uuid"]  # preserve (fresh dest: no collision)
+                nodes.append(node)
+            if nodes:
+                dst.append_tree("root", nodes)
+        except BaseException:
+            if created:
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+            raise
+
+        # ---- response: the listing format rendered against the new file ----
+        return list_sections(dest_path)
+
+
 class MarkoDoc:
     """A markdown document addressed and edited through marko."""
 
