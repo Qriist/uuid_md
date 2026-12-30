@@ -1383,7 +1383,8 @@ class MarkoDoc:
         # ---- execute the move ----
         if t == "ListItem":
             self._detach_bullet(root, owner, ancestors)
-            self._attach_moved_bullet(root, ptype, dest, sib, owner)
+            self._attach_moved_bullet(root, ptype, dest, sib, owner,
+                                      position)
         else:
             blocks = self._collect_section_blocks(root, owner)
             self._detach_blocks(root, blocks)
@@ -1398,29 +1399,74 @@ class MarkoDoc:
     def _move_is_noop(self, root, owner, ancestors, t, ptype, dest, sib,
                       position) -> bool:
         """Honest no-op: the element is already where the call would put it.
-        Conservative by design -- when in doubt, move (idempotent landing)."""
+        Conservative by design -- when in doubt, move (idempotent landing).
+        Complete matrix (2026-12-30 report, issue 1): root / bullet /
+        SECTION destinations, first and last positions, sibling-anchored."""
+        content_kids = [c for c in root.children
+                        if _is_block(c) and c.get_type() != "BlankLine"]
         if sib is None:
-            if position != "last":
-                return False
             if t != "ListItem":
-                # heading: already the last content block at root, moving to root
+                # heading move
                 if ptype == "root":
-                    kids = [c for c in root.children
-                            if _is_block(c) and c.get_type() != "BlankLine"]
-                    return bool(kids) and kids[-1] is owner
+                    if not content_kids:
+                        return False
+                    if position == "last":
+                        return content_kids[-1] is owner
+                    return content_kids[0] is owner
                 return False
             cur_list = self._list_containing_item(root, owner)
             if cur_list is None:
                 return False
             items = [c for c in cur_list.children if _is_block(c)]
-            if not items or items[-1] is not owner:
+            if not items:
                 return False
             if ptype == "root":
-                kids = [c for c in root.children
-                        if _is_block(c) and c.get_type() != "BlankLine"]
-                return bool(kids) and kids[-1] is cur_list
-            if ptype == "ListItem" and len(ancestors) >= 2:
-                return ancestors[-2] is dest
+                if not content_kids:
+                    return False
+                if position == "last":
+                    return items[-1] is owner and content_kids[-1] is cur_list
+                # first: mirrors _place_bullet_root -- join the trailing list
+                # at 0 WHEN the trailing block is a List; otherwise the
+                # attach inserts a new list at index 0 (a different place)
+                # -- conservative: not a no-op
+                if content_kids[-1].get_type() == "List":
+                    trailing = content_kids[-1]
+                    titems = [c for c in trailing.children if _is_block(c)]
+                    return (cur_list is trailing and bool(titems)
+                            and titems[0] is owner)
+                return False
+            if ptype == "ListItem":
+                if len(ancestors) < 2 or ancestors[-2] is not dest:
+                    return False
+                if position == "last":
+                    return items[-1] is owner
+                nested = next((c for c in dest.children
+                               if _is_block(c) and c.get_type() == "List"), None)
+                return nested is not None and cur_list is nested \
+                    and items[0] is owner
+            if ptype in ("Heading", "SetextHeading"):
+                # section destination (report issue 1: this branch was
+                # missing -- section no-ops never fired)
+                owner_block = self._root_block_of(root, owner)
+                if owner_block is None:
+                    return False
+                hidx, end = self._section_bounds(root, dest)
+                try:
+                    obidx = root.children.index(owner_block)
+                except ValueError:
+                    return False
+                if not (hidx < obidx < end):
+                    return False
+                content_idx = [i for i in range(hidx + 1, end)
+                               if _is_block(root.children[i])
+                               and root.children[i].get_type() != "BlankLine"]
+                if not content_idx:
+                    return False
+                if position == "last":
+                    return (owner_block is root.children[content_idx[-1]]
+                            and items[-1] is owner)
+                return (owner_block is root.children[content_idx[0]]
+                        and items[0] is owner)
             return False
         # sibling given: no-op iff the sibling is the node directly before
         # the owner in the same list, and the owner already sits in the
@@ -1436,12 +1482,35 @@ class MarkoDoc:
         if sidx != cidx - 1:
             return False
         if ptype == "root":
-            kids = [c for c in root.children
-                    if _is_block(c) and c.get_type() != "BlankLine"]
-            return cur_list in kids
+            return cur_list in content_kids
         if ptype == "ListItem" and len(ancestors) >= 2:
             return ancestors[-2] is dest
+        if ptype in ("Heading", "SetextHeading"):
+            owner_block = self._root_block_of(root, owner)
+            if owner_block is None:
+                return False
+            hidx, end = self._section_bounds(root, dest)
+            try:
+                return hidx < root.children.index(owner_block) < end
+            except ValueError:
+                return False
         return False
+
+    def _section_bounds(self, root, heading):
+        """(hidx, end) of a heading's derived section range over root's
+        children: the heading index, and the exclusive end (the next
+        same-or-higher-level heading)."""
+        kids = root.children
+        hidx = kids.index(heading)
+        level = heading.level
+        end = len(kids)
+        for i in range(hidx + 1, len(kids)):
+            c = kids[i]
+            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= level):
+                end = i
+                break
+        return hidx, end
 
     def _move_readback(self, uuid, to_parent, ptype, dest, root, owner,
                        ancestors, t, noop) -> dict:
@@ -1496,61 +1565,91 @@ class MarkoDoc:
                    if _is_block(c) and c.get_type() != "BlankLine"]
         return blocks
 
-    def _attach_moved_bullet(self, root, ptype, dest, sib, owner):
-        """Place a moved (existing) ListItem at the destination."""
+    def _attach_moved_bullet(self, root, ptype, dest, sib, owner,
+                             position="last"):
+        """Place a moved (existing) ListItem at the destination, HONORING
+        position (2026-12-30 report, issue 2: first was inert). Mirrors the
+        established _place_bullet_* insert semantics -- move does not invent
+        its own placement."""
         if sib is not None:
             self._place_sibling(root, ptype, dest, sib, "bullet",
                                 None, None, owner)
             return
         if ptype == "root":
+            # mirrors _place_bullet_root: join the trailing list (insert 0 /
+            # append per position), else a new list among root's children
             kids = root.children
             last = None
             for c in kids:
                 if _is_block(c) and c.get_type() != "BlankLine":
                     last = c
-            if last is not None and last.get_type() == "List":
-                last.children.append(owner)
+            new_list = None
+            if last is None or last.get_type() != "List":
+                new_list = List(List.ParseInfo("-", False, 1))
+                new_list.children = [owner]
+            if position == "first":
+                if new_list is not None:
+                    kids.insert(0, new_list)
+                else:
+                    last.children.insert(0, owner)
+            else:
+                if new_list is not None:
+                    kids.append(new_list)
+                else:
+                    last.children.append(owner)
+        elif ptype == "ListItem":
+            # mirrors _place_bullet_under_item
+            kids = dest.children
+            nested = next((c for c in kids
+                           if _is_block(c) and c.get_type() == "List"), None)
+            if nested is not None:
+                if position == "first":
+                    nested.children.insert(0, owner)
+                else:
+                    nested.children.append(owner)
             else:
                 new_list = List(List.ParseInfo("-", False, 1))
                 new_list.children = [owner]
-                kids.append(new_list)
-        elif ptype == "ListItem":
-            nested = next((c for c in dest.children
-                           if _is_block(c) and c.get_type() == "List"), None)
-            if nested is None:
-                nested = List(List.ParseInfo("-", False, 1))
-                dest.children.append(nested)
-            nested.children.append(owner)
+                if position == "first":
+                    kids.insert(0, new_list)
+                else:
+                    kids.append(new_list)
         else:  # section
-            self._attach_bullet_in_section(root, dest, owner)
+            self._attach_bullet_in_section(root, dest, owner, position)
 
-    def _attach_bullet_in_section(self, root, heading, owner):
-        """Append a moved bullet to a section's end: join the trailing list
-        or wrap in a new list after the section's last content block."""
+    def _attach_bullet_in_section(self, root, heading, owner,
+                                  position="last"):
+        """Append/insert a moved bullet in a section, honoring position
+        (mirrors _place_in_section): last = end of the section (join the
+        trailing list); first = beginning (join the leading list at 0)."""
         kids = root.children
-        hidx = kids.index(heading)
-        level = heading.level
-        end = len(kids)
-        for i in range(hidx + 1, len(kids)):
-            c = kids[i]
-            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
-                    and c.level <= level):
-                end = i
-                break
+        hidx, end = self._section_bounds(root, heading)
         content_idx = [i for i in range(hidx + 1, end)
                        if _is_block(kids[i]) and kids[i].get_type() != "BlankLine"]
-        if content_idx:
-            last = kids[content_idx[-1]]
-            if last.get_type() == "List":
-                last.children.append(owner)
-                return
-            new_list = List(List.ParseInfo("-", False, 1))
-            new_list.children = [owner]
-            kids.insert(content_idx[-1] + 1, new_list)
+
+        def _wrap():
+            nl = List(List.ParseInfo("-", False, 1))
+            nl.children = [owner]
+            return nl
+
+        if position == "last":
+            if content_idx:
+                last = kids[content_idx[-1]]
+                if last.get_type() == "List":
+                    last.children.append(owner)
+                    return
+                kids.insert(content_idx[-1] + 1, _wrap())
+            else:
+                kids.insert(hidx + 1, _wrap())
         else:
-            new_list = List(List.ParseInfo("-", False, 1))
-            new_list.children = [owner]
-            kids.insert(hidx + 1, new_list)
+            if content_idx:
+                first = kids[content_idx[0]]
+                if first.get_type() == "List":
+                    first.children.insert(0, owner)
+                    return
+                kids.insert(content_idx[0], _wrap())
+            else:
+                kids.insert(hidx + 1, _wrap())
 
     def _attach_moved_heading(self, root, ptype, dest, sib, blocks,
                               position="last"):
