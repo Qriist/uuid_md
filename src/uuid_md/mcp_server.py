@@ -861,6 +861,61 @@ def md_append_tree(path: str, nodes: list, parent: str = "root",
 
 @server.tool()
 @wrap_errors
+def md_move(path: str, uuid: str, to_parent: str,
+            sibling: Optional[str] = None, position: str = "last",
+            batch_key: Optional[str] = None, batch_index: Optional[int] = None,
+            batch_total: Optional[int] = None) -> str:
+    """Move (relocate) an element, PRESERVING its marker uuid (FR1, ruled
+    2026-12-29). The uuid-stability payoff: external references, log lines,
+    and cross-file citations survive the move without rewrite -- no
+    delete/re-add identity churn.
+
+    path: absolute path to an existing markdown file (move requires an
+      existing file -- there is no create key; the element must exist).
+    uuid: the element to move.
+    to_parent: destination -- "root", a bullet uuid (the element nests under
+      it), or a heading uuid (section placement).
+    sibling: optional destination anchor -- same rules as insert/append
+      (bullet joins the sibling's list; a non-bullet with a ListItem sibling
+      in a top-level list SPLITS that list at the sibling; scope must match
+      the destination parent). Supersedes `position`.
+    position: "first" or "last" (default "last") within the destination.
+
+    Semantics:
+    - bullet: moves WITH its nested subtree (outliner convention).
+    - heading: moves with its DERIVED SECTION RANGE (the heading plus the
+      blocks up to the next same-or-higher-level heading) -- a heading moved
+      alone would silently re-parent its content into the preceding section.
+    - cycle refusal: to_parent == the element or one of its descendants is
+      refused.
+    - same scope + already at the target position: honest no-op (nothing
+      written; the response carries noop: true).
+    - one file rewrite, all-or-nothing, under the file lock.
+
+    Response (JSON): {"uuid": str, "new_parent": "root"|uuid, "index": int
+    (0-based position within the new container), "noop": bool}.
+
+    batch_key / batch_index / batch_total: same ordered-batch params as
+    md_append (see its docstring for the full contract).
+    """
+    _require_file(path)
+    _validate_parent(path, to_parent)
+    if position not in ("first", "last"):
+        raise ValueError("position must be 'first' or 'last'")
+    _check_batch_params(batch_key, batch_index, batch_total)
+    op_kwargs = {"uuid": uuid, "to_parent": to_parent, "sibling": sibling,
+                 "position": position}
+    if batch_key is not None:
+        result = _run_batched(path, "_move_impl", op_kwargs,
+                              batch_key, batch_index, batch_total)
+        return json.dumps(result, indent=2)
+    doc = MarkoDoc(path)
+    result = doc.move(uuid, to_parent, sibling=sibling, position=position)
+    return json.dumps(result, indent=2)
+
+
+@server.tool()
+@wrap_errors
 def md_convert(source: str, target: str) -> str:
     """Convert an arbitrary (plain) markdown file INTO uuid_md format.
 

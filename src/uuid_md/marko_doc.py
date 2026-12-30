@@ -940,6 +940,315 @@ class MarkoDoc:
             self._save(self._emit(doc))
         return uuid
 
+    # ---- move (FR1, user ruling 2026-12-29): uuid-preserving relocate ----
+    def move(self, uuid: str, to_parent, sibling=None, position="last") -> dict:
+        """Public entry: holds the file lock across the whole mutation.
+        Move requires an existing file (no create key -- a move's element
+        must exist to be moved)."""
+        with _file_lock(self.path):
+            return self._move_impl(uuid, to_parent, sibling, position)
+
+    def _move_impl(self, uuid: str, to_parent, sibling=None, position="last",
+                   preloaded=None, save=True) -> dict:
+        """Relocate an element, PRESERVING its marker uuid (FR1).
+
+        Bullet: moves with its subtree (outliner convention). Heading: moves
+        with its derived section range (the heading plus the blocks up to the
+        next same-or-higher-level heading) -- a heading moved alone would
+        silently re-parent its content into the preceding section.
+
+        to_parent: "root", a bullet uuid (nesting), or a heading uuid
+        (section). sibling: destination anchor (same rules as insert/append,
+        including the list-split amendment). position: first/last, superseded
+        by sibling. Cycle refusal: to_parent == the element or one of its
+        descendants. Same scope + already at the target position: honest
+        no-op (noop: true, nothing written).
+
+        Returns {"uuid", "new_parent", "index", "noop"}: index is the moved
+        element's 0-based position within its new container (list children
+        for bullets; root children for top-level heading moves).
+        """
+        if preloaded is None:
+            preloaded = self._load_mut()
+        text, doc = preloaded
+        root = doc
+        owner, ancestors = _find_with_ancestors(text, doc, uuid)
+        if owner is None:
+            raise KeyError(f"uuid not found: {uuid}")
+        t = owner.get_type()
+        if t not in ("ListItem", "Heading", "SetextHeading"):
+            raise ValueError(
+                f"cannot move element type: {t} -- paragraphs are leaves")
+
+        # ---- resolve the destination parent (base tree; single op, no
+        # fragment nodes exist yet, so position resolution is coherent) ----
+        if to_parent == "root":
+            ptype, dest = "root", root
+        else:
+            if not isinstance(to_parent, str) or not to_parent:
+                raise ValueError(
+                    "to_parent must be 'root', a bullet uuid, or a heading uuid")
+            dest = _find_owner(text, doc, to_parent)
+            if dest is None:
+                raise KeyError(f"to_parent uuid not found: {to_parent}")
+            ptype = dest.get_type()
+        if ptype not in ("root", "ListItem", "Heading", "SetextHeading"):
+            raise ValueError(
+                f"to_parent must be 'root', a bullet (ListItem), or a heading "
+                f"(section); got {ptype} -- paragraphs are leaves")
+
+        # ---- cycle refusals ----
+        if dest is owner:
+            raise ValueError(f"cannot move {uuid} under itself (cycle)")
+        if ptype == "ListItem":
+            def _contains(el, target):
+                if el is target:
+                    return True
+                return any(_contains(c, target) for c in _bchildren(el))
+            if _contains(owner, dest):
+                raise ValueError(
+                    f"cannot move {uuid} under its own descendant (cycle)")
+        if ptype == "ListItem" and t in ("Heading", "SetextHeading"):
+            raise ValueError(
+                "headings cannot nest under a bullet -- to_parent must be "
+                "'root' or a heading (section)")
+
+        # ---- sibling anchor resolution ----
+        sib = None
+        if sibling is not None:
+            if not isinstance(sibling, str) or not sibling:
+                raise ValueError("sibling must be a uuid string")
+            sib = _find_owner(text, doc, sibling)
+            if sib is None:
+                raise KeyError(f"sibling uuid not found: {sibling}")
+            if sib is owner:
+                raise ValueError("sibling cannot be the moved element itself")
+
+        # ---- no-op detection: same scope + already at the target position ----
+        noop = self._move_is_noop(root, owner, ancestors, t, ptype, dest,
+                                  sib, position)
+        if noop:
+            if save:
+                pass  # nothing written; no-op mints no write
+            return self._move_readback(uuid, to_parent, ptype, dest, root,
+                                      owner, ancestors, t, noop=True)
+
+        # ---- execute the move ----
+        if t == "ListItem":
+            self._detach_bullet(root, owner, ancestors)
+            self._attach_moved_bullet(root, ptype, dest, sib, owner)
+        else:
+            blocks = self._collect_section_blocks(root, owner)
+            self._detach_blocks(root, blocks)
+            self._attach_moved_heading(root, ptype, dest, sib, blocks,
+                                       position)
+
+        if save:
+            self._save(self._emit(doc))
+        return self._move_readback(uuid, to_parent, ptype, dest, root,
+                                  owner, ancestors, t, noop=False)
+
+    def _move_is_noop(self, root, owner, ancestors, t, ptype, dest, sib,
+                      position) -> bool:
+        """Honest no-op: the element is already where the call would put it.
+        Conservative by design -- when in doubt, move (idempotent landing)."""
+        if sib is None:
+            if position != "last":
+                return False
+            if t != "ListItem":
+                # heading: already the last content block at root, moving to root
+                if ptype == "root":
+                    kids = [c for c in root.children
+                            if _is_block(c) and c.get_type() != "BlankLine"]
+                    return bool(kids) and kids[-1] is owner
+                return False
+            cur_list = self._list_containing_item(root, owner)
+            if cur_list is None:
+                return False
+            items = [c for c in cur_list.children if _is_block(c)]
+            if not items or items[-1] is not owner:
+                return False
+            if ptype == "root":
+                kids = [c for c in root.children
+                        if _is_block(c) and c.get_type() != "BlankLine"]
+                return bool(kids) and kids[-1] is cur_list
+            if ptype == "ListItem" and len(ancestors) >= 2:
+                return ancestors[-2] is dest
+            return False
+        # sibling given: no-op iff the sibling is the node directly before
+        # the owner in the same list, and the owner already sits in the
+        # destination scope
+        if t != "ListItem":
+            return False
+        cur_list = self._list_containing_item(root, owner)
+        sib_list = self._list_containing_item(root, sib)
+        if cur_list is None or cur_list is not sib_list:
+            return False
+        cidx = next(i for i, c in enumerate(cur_list.children) if c is owner)
+        sidx = next(i for i, c in enumerate(cur_list.children) if c is sib)
+        if sidx != cidx - 1:
+            return False
+        if ptype == "root":
+            kids = [c for c in root.children
+                    if _is_block(c) and c.get_type() != "BlankLine"]
+            return cur_list in kids
+        if ptype == "ListItem" and len(ancestors) >= 2:
+            return ancestors[-2] is dest
+        return False
+
+    def _move_readback(self, uuid, to_parent, ptype, dest, root, owner,
+                       ancestors, t, noop) -> dict:
+        """The move's readback: uuid + normalized new_parent + 0-based index
+        within the new container."""
+        if t == "ListItem":
+            lst = self._list_containing_item(root, owner)
+            index = (next(i for i, c in enumerate(lst.children) if c is owner)
+                     if lst is not None else None)
+        else:
+            try:
+                index = root.children.index(owner)
+            except ValueError:
+                index = None
+        return {"uuid": uuid,
+                "new_parent": "root" if ptype == "root" else to_parent,
+                "index": index,
+                "noop": noop}
+
+    def _detach_bullet(self, root, owner, ancestors):
+        """Remove a ListItem from its list; cascade an emptied list out."""
+        parent_list = self._list_containing_item(root, owner)
+        if parent_list is None:
+            raise ValueError("could not locate the moved bullet's list")
+        del parent_list.children[parent_list.children.index(owner)]
+        if not any(_is_block(c) and c.get_type() == "ListItem"
+                   for c in parent_list.children):
+            # empty list: drop it from its parent
+            if len(ancestors) >= 2:
+                gparent = ancestors[-2]
+                gparent.children.remove(parent_list)
+
+    def _detach_blocks(self, root, blocks):
+        for b in blocks:
+            root.children.remove(b)
+
+    def _collect_section_blocks(self, root, heading):
+        """The heading plus its derived section range (content blocks;
+        BlankLines stay behind -- shaping re-adds them)."""
+        kids = root.children
+        hidx = kids.index(heading)
+        level = heading.level
+        end = len(kids)
+        for i in range(hidx + 1, len(kids)):
+            c = kids[i]
+            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= level):
+                end = i
+                break
+        blocks = [heading]
+        blocks += [c for c in kids[hidx + 1:end]
+                   if _is_block(c) and c.get_type() != "BlankLine"]
+        return blocks
+
+    def _attach_moved_bullet(self, root, ptype, dest, sib, owner):
+        """Place a moved (existing) ListItem at the destination."""
+        if sib is not None:
+            self._place_sibling(root, ptype, dest, sib, "bullet",
+                                None, None, owner)
+            return
+        if ptype == "root":
+            kids = root.children
+            last = None
+            for c in kids:
+                if _is_block(c) and c.get_type() != "BlankLine":
+                    last = c
+            if last is not None and last.get_type() == "List":
+                last.children.append(owner)
+            else:
+                new_list = List(List.ParseInfo("-", False, 1))
+                new_list.children = [owner]
+                kids.append(new_list)
+        elif ptype == "ListItem":
+            nested = next((c for c in dest.children
+                           if _is_block(c) and c.get_type() == "List"), None)
+            if nested is None:
+                nested = List(List.ParseInfo("-", False, 1))
+                dest.children.append(nested)
+            nested.children.append(owner)
+        else:  # section
+            self._attach_bullet_in_section(root, dest, owner)
+
+    def _attach_bullet_in_section(self, root, heading, owner):
+        """Append a moved bullet to a section's end: join the trailing list
+        or wrap in a new list after the section's last content block."""
+        kids = root.children
+        hidx = kids.index(heading)
+        level = heading.level
+        end = len(kids)
+        for i in range(hidx + 1, len(kids)):
+            c = kids[i]
+            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= level):
+                end = i
+                break
+        content_idx = [i for i in range(hidx + 1, end)
+                       if _is_block(kids[i]) and kids[i].get_type() != "BlankLine"]
+        if content_idx:
+            last = kids[content_idx[-1]]
+            if last.get_type() == "List":
+                last.children.append(owner)
+                return
+            new_list = List(List.ParseInfo("-", False, 1))
+            new_list.children = [owner]
+            kids.insert(content_idx[-1] + 1, new_list)
+        else:
+            new_list = List(List.ParseInfo("-", False, 1))
+            new_list.children = [owner]
+            kids.insert(hidx + 1, new_list)
+
+    def _attach_moved_heading(self, root, ptype, dest, sib, blocks,
+                              position="last"):
+        """Place a moved heading (+ its range blocks, in order) at the
+        destination."""
+        if sib is not None:
+            self._place_sibling(root, ptype, dest, sib, "heading",
+                                blocks[0], None, None)
+            bidx = root.children.index(blocks[0])
+            for i, b in enumerate(blocks[1:]):
+                root.children.insert(bidx + 1 + i, b)
+            return
+        if ptype == "root":
+            if position == "first":
+                root.children[0:0] = blocks
+            else:
+                root.children.extend(blocks)
+        elif ptype == "Heading":
+            self._attach_heading_in_section(root, dest, blocks, position)
+        else:  # ListItem -- refused earlier; belt-and-braces
+            raise ValueError("headings cannot nest under a bullet")
+
+    def _attach_heading_in_section(self, root, heading, blocks,
+                                   position="last"):
+        """Insert a moved heading (+ range) at a section's end (last) or
+        beginning (first, right after the heading)."""
+        kids = root.children
+        hidx = kids.index(heading)
+        level = heading.level
+        end = len(kids)
+        for i in range(hidx + 1, len(kids)):
+            c = kids[i]
+            if (_is_block(c) and c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= level):
+                end = i
+                break
+        content_idx = [i for i in range(hidx + 1, end)
+                       if _is_block(kids[i]) and kids[i].get_type() != "BlankLine"]
+        if position == "first":
+            at = hidx + 1
+        else:
+            at = (content_idx[-1] + 1) if content_idx else (hidx + 1)
+        for i, b in enumerate(blocks):
+            kids.insert(at + i, b)
+
     # ---- batch path (2026-12-28): ordered ops in ONE load-mutate-save ----
     def apply_ops(self, ops) -> list:
         """Apply an ordered sequence of operations in ONE load-mutate-save
