@@ -600,16 +600,23 @@ def md_append(path: str, parent: str, element: str, content: str,
     content: single-line clean text; the ^[uuid] marker is added automatically.
     Consecutive top-level bullets join one list (list-join). Headings and
     paragraphs cannot nest under a bullet (use root or a section parent).
-    sibling: optional uuid -- POSITION ANCHOR (ruled 2026-12-23, HANDOFF 17):
-      the parent scopes the placement, the sibling positions it in the
-      vertical spread. The new element is placed DIRECTLY AFTER the sibling:
-      a bullet sibling with a bullet element JOINS that list (next item after
-      the sibling); otherwise a new standalone block starts after the
-      sibling's top-level block. The sibling must resolve within the parent's
-      scope (root = anywhere; section heading = inside the section; bullet =
-      inside the bullet's subtree) -- mismatch is refused. The
-      insert/append position distinction is superseded by the anchor. A
-      standalone bullet that would re-merge into an adjacent list is refused.
+    sibling: optional uuid -- POSITION ANCHOR (ruled 2026-12-23, HANDOFF 17;
+      AMENDED 2026-12-29): the parent scopes the placement, the sibling
+      positions it in the vertical spread. The new element is placed
+      DIRECTLY AFTER the sibling: a bullet sibling with a bullet element
+      JOINS that list (next item after the sibling); a NON-BULLET element
+      with a ListItem sibling in a TOP-LEVEL list SPLITS that list at the
+      sibling -- the block lands directly after the sibling item, and the
+      items following it move to a new list below (subsection authoring:
+      "- A / - B / ### H / - C / - D" from sibling=B). Fallbacks: the
+      sibling's list is nested (inside a bullet -- item-level is impossible,
+      headings/paragraphs cannot nest under a bullet) or the sibling is the
+      last item -- the block starts after the sibling's top-level block.
+      The sibling must resolve within the parent's scope (root = anywhere;
+      section heading = inside the section; bullet = inside the bullet's
+      subtree) -- mismatch is refused. The insert/append position
+      distinction is superseded by the anchor. A standalone bullet that
+      would re-merge into an adjacent list is refused.
     batch_key / batch_index / batch_total: optional ORDERED-BATCH params
       (ruled 2026-12-28) -- all three or none. batch_key must be a STRICT
       UUIDv7 (Qatena pattern: lowercase 8-4-4-4-12 hex, version nibble 7;
@@ -652,9 +659,12 @@ def md_insert(path: str, parent: str, element: str, content: str,
     that heading's section (right after the heading; a bullet joins the
     section's leading list at position 0).
 
-    sibling (ruled 2026-12-23, HANDOFF 17): same anchor semantics as
-    md_append -- when set, it SUPERSEDES the first/last position: the element
-    is placed directly after the sibling (join-or-new-block rule).
+    sibling (ruled 2026-12-23, HANDOFF 17; AMENDED 2026-12-29): same anchor
+    semantics as md_append -- when set, it SUPERSEDES the first/last
+    position: the element is placed directly after the sibling (bullet
+    sibling + bullet element joins that list; non-bullet element with a
+    ListItem sibling in a top-level list SPLITS that list at the sibling --
+    see md_append's sibling paragraph for the full rule and fallbacks).
 
     batch_key / batch_index / batch_total: same ordered-batch params as
     md_append (see its docstring for the full contract).
@@ -742,11 +752,13 @@ def md_append_tree(path: str, nodes: list, parent: str = "root",
                  another node in this call (defaults to this tool's parent
                  param); forward refs allowed; sibling order follows the
                  array order
-      sibling -- optional (HANDOFF 17): an x-ref of an EARLIER node in this
-                 call, or an existing document uuid. The node is placed
-                 directly after the sibling: bullet sibling + bullet element
-                 joins that list; else a standalone block after the sibling's
-                 top-level block. The node's parent scopes the sibling; scope
+      sibling -- optional (HANDOFF 17; AMENDED 2026-12-29): an x-ref of an
+                 EARLIER node in this call, or an existing document uuid. The
+                 node is placed directly after the sibling: bullet sibling +
+                 bullet element joins that list; non-bullet element with a
+                 ListItem sibling in a top-level list SPLITS that list at the
+                 sibling (see md_append's sibling paragraph for the full rule
+                 and fallbacks). The node's parent scopes the sibling; scope
                  mismatch and re-merge adjacency are refused.
     parent: graft point -- "root", an existing bullet uuid, or an existing
     heading uuid (section placement).

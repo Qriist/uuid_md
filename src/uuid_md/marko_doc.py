@@ -37,12 +37,16 @@ Parent model (ruled 2026-12-23): "root", a bullet uuid (nesting), or a
 heading uuid -- section placement over the derived range (the heading plus
 sibling blocks up to the next same-or-higher-level heading). Paragraphs are
 leaves. insert = first/immediate child; append = last child.
-Sibling anchor (ruled 2026-12-23): `sibling` = a uuid -- the parent scopes
-the placement, the sibling positions it in the vertical spread: the new
-element goes directly after the sibling, JOINING the sibling's list when the
-element is a bullet (else a new standalone block starts after the sibling's
-top-level block). Scope mismatch and re-merge adjacency are refused.
-append_tree nodes take the same anchor as a `sibling` field (xref or uuid).
+Sibling anchor (ruled 2026-12-23; AMENDED 2026-12-29): `sibling` = a uuid --
+the parent scopes the placement, the sibling positions it in the vertical
+spread: the new element goes directly after the sibling, JOINING the
+sibling's list when the element is a bullet; a NON-BULLET element with a
+ListItem sibling in a TOP-LEVEL list SPLITS that list at the sibling (the
+block lands directly after the sibling item, following items move to a new
+list below; nested-list and last-item siblings fall back to
+after-the-top-level-block). Scope mismatch and re-merge adjacency are
+refused. append_tree nodes take the same anchor as a `sibling` field
+(xref or uuid).
 """
 import io
 import os
@@ -53,7 +57,7 @@ import tempfile
 import threading
 
 import marko
-from marko.block import BlockElement
+from marko.block import BlockElement, List
 from marko.md_renderer import MarkdownRenderer
 
 # --- uuid minting: local uuid7 module ---
@@ -1089,10 +1093,16 @@ class MarkoDoc:
                        new, lst, item):
         """Place `element` anchored to `sib`: JOIN the sibling's type if it
         can -- a bullet sibling with a bullet element joins that list,
-        directly after the sibling -- else start a new standalone block
-        directly after the sibling's top-level block. Scope is checked
-        first; a standalone bullet that would re-merge into an adjacent list
-        is refused."""
+        directly after the sibling. A NON-BULLET element with a ListItem
+        sibling in a TOP-LEVEL list SPLITS that list at the sibling (ruled
+        2026-12-29, HANDOFF 17 amendment): the block lands directly after
+        the sibling item, and the items following it move to a new list
+        below. Fallbacks: the sibling's list is nested (inside a bullet --
+        item-level is impossible, headings/paragraphs cannot nest under a
+        bullet) or the sibling is the last item -- the block starts after
+        the sibling's top-level block as before. Scope is checked first; a
+        standalone bullet that would re-merge into an adjacent list is
+        refused."""
         self._check_sibling_scope(root, ptype, parent_node, sib)
         kids = root.children
         if sib.get_type() == "ListItem" and element == "bullet":
@@ -1102,6 +1112,24 @@ class MarkoDoc:
             idx = next(i for i, c in enumerate(parent_list.children) if c is sib)
             parent_list.children.insert(idx + 1, item)
             return
+        if element != "bullet" and sib.get_type() == "ListItem":
+            # item-level placement via list-split (HANDOFF 17 amendment)
+            parent_list = self._list_containing_item(root, sib)
+            if parent_list is not None and any(c is parent_list for c in kids):
+                idx = next(i for i, c in enumerate(parent_list.children) if c is sib)
+                tail = parent_list.children[idx + 1:]
+                if tail:
+                    bidx = next(i for i, c in enumerate(kids) if c is parent_list)
+                    new_list = List(List.ParseInfo(
+                        parent_list.bullet, parent_list.ordered, parent_list.start))
+                    new_list.tight = parent_list.tight
+                    new_list.children = list(tail)
+                    del parent_list.children[idx + 1:]
+                    kids.insert(bidx + 1, new)
+                    kids.insert(bidx + 2, new_list)
+                    return
+                # last item: no split needed -- fall through to block-level
+                # (after the list), identical outcome
         sib_block = self._root_block_of(root, sib)
         if sib_block is None or not any(c is sib_block for c in kids):
             raise ValueError("could not locate the sibling's top-level block")
