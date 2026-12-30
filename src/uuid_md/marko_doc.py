@@ -665,6 +665,30 @@ class MarkoDoc:
                     raise ValueError(f"node {cur!r}: parent ref {pk!r} not declared")
                 cur = pk
 
+        # Pre-resolve every uuid-addressed parent/sibling against the BASE
+        # tree (bug #1 fix, 2026-12-29): fragment-built nodes carry
+        # fragment-local source_spans; resolving uuid targets BY POSITION
+        # after fragment nodes are placed (pass 2) can misresolve when a
+        # marker position falls inside such a span. Resolving all of them
+        # against the base tree BEFORE any placement closes that drift
+        # window; placement then works from the resolved node objects.
+        resolved_target = {}   # uuid -> node (parent, both placement paths)
+        resolved_sibling = {}  # uuid -> node (sibling-anchored path)
+        for ref in order:
+            el, uuid, element, lst, pspec, sspec = ref_map[ref]
+            if (sspec is not None and not sspec.startswith("x")
+                    and sspec not in resolved_sibling):
+                node = _find_owner(text, doc, sspec)
+                if node is None:
+                    raise KeyError(f"node {ref!r}: sibling uuid not found: {sspec}")
+                resolved_sibling[sspec] = node
+            if (pspec != "root" and not pspec.startswith("x")
+                    and pspec not in resolved_target):
+                node = _find_owner(text, doc, pspec)
+                if node is None:
+                    raise KeyError(f"parent uuid not found: {pspec}")
+                resolved_target[pspec] = node
+
         # pass 2: place in array order (forward refs attach with the parent node)
         placed = set()  # refs placed so far -- sibling xrefs must be earlier
         for ref in order:
@@ -681,10 +705,7 @@ class MarkoDoc:
                             f"reference an earlier node in this call")
                     sib = ref_map[sspec][0]
                 else:
-                    sib = _find_owner(text, doc, sspec)
-                    if sib is None:
-                        raise KeyError(
-                            f"node {ref!r}: sibling uuid not found: {sspec}")
+                    sib = resolved_sibling[sspec]
                 # resolve the parent scope node
                 if pspec == "root":
                     ptype, parent_node = "root", doc
@@ -695,9 +716,7 @@ class MarkoDoc:
                     parent_node = ref_map[pspec][0]
                     ptype = parent_node.get_type()
                 else:
-                    parent_node = _find_owner(text, doc, pspec)
-                    if parent_node is None:
-                        raise KeyError(f"parent uuid not found: {pspec}")
+                    parent_node = resolved_target[pspec]
                     ptype = parent_node.get_type()
                 if ptype == "ListItem" and element != "bullet":
                     raise ValueError(
@@ -724,9 +743,7 @@ class MarkoDoc:
                     raise ValueError(f"node {ref!r}: parent ref {pspec!r} not declared")
                 target = ref_map[pspec][0]
             else:  # existing uuid
-                target = _find_owner(text, doc, pspec)
-                if target is None:
-                    raise KeyError(f"parent uuid not found: {pspec}")
+                target = resolved_target[pspec]
             ttype = target.get_type()
             if ttype == "ListItem":
                 if element != "bullet":
@@ -885,6 +902,20 @@ class MarkoDoc:
                     raise ValueError(
                         f"batch op {i} ({name}) failed: {e} -- the whole "
                         f"batch is aborted, nothing was written") from e
+                if i + 1 < len(ops):
+                    # Re-sync the resolution base (bug #1, 2026-12-29): emit
+                    # the mutated doc to canonical text and re-parse, so the
+                    # next op resolves against a coherent (text, tree) pair.
+                    # Without this, the fragment-built nodes of THIS op carry
+                    # fragment-local source_spans while later ops resolve by
+                    # position in the BASE text -- a marker position falling
+                    # inside such a span misresolves to the wrong node (bogus
+                    # scope refusals, or silent misplacement when no scope
+                    # check runs). The re-sync is exactly what a non-batch
+                    # call sees: the live tree including prior ops' effects.
+                    text_now = self._emit(doc)
+                    preloaded = (text_now, self._parse(text_now))
+                    doc = preloaded[1]
             self._save(self._emit(doc))
             return results
 
