@@ -612,12 +612,14 @@ def clone_skeleton(source_path: str, dest_path: str,
     - Parent directory must exist (no hidden mkdir; FR3 discipline).
     - Empty source is fine: the (empty) file is created and the response is
       the empty-listing marker.
-    - UUID policy: default PRESERVES the source heading uuids (a fresh
-      destination has no collision, so FR2's policy applies uniformly;
-      reference-bearing migrations stay valid across both files).
-      remint=True mints fresh uuids for every heading (fresh-identity
-      mode). Marker-less source headings are minted in BOTH modes (new-file
-      elements mint -- the stability invariant covers existing uuids).
+    - UUID policy, stated per case: a source heading WITH a marker uuid is
+      PRESERVED by default (remint=False; a fresh destination has no
+      collision, FR2's policy uniform, migrations stay reference-valid)
+      and REPLACED by a fresh uuid under remint=True. A MARKER-LESS source
+      heading gets a FRESH uuid in BOTH modes -- there is no source uuid
+      to preserve (new-file elements mint; the stability invariant covers
+      existing uuids). Default = preserve-where-possible, mint-where-
+      necessary; remint=True = mint everything.
     - Source guard posture: listing verbs' -- the skeleton only READS
       heading spans (never re-emits the source), so unsupported blocks in
       the source do not refuse it.

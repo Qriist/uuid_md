@@ -967,11 +967,20 @@ def md_clone_skeleton(source_path: str, dest_path: str,
     dest_path: the NEW file. It MUST NOT exist -- auto-fail (this verb
       creates; it never writes over). The parent directory must already
       exist (no hidden mkdir).
-    remint: bool = False -- UUID policy. Default PRESERVES the source
-      heading uuids in the new file (a fresh destination has no collision;
-      reference-bearing migrations stay valid across both files).
-      remint=True mints fresh uuids for every heading (fresh-identity
-      mode). Marker-less source headings are minted in BOTH modes.
+    remint: bool = False -- UUID policy, stated per case:
+      - Source heading HAS a marker uuid: default (remint=False) PRESERVES
+        that exact uuid in the new file (a fresh destination has no
+        collision; reference-bearing migrations stay valid across both
+        files). remint=True does NOT preserve it -- a fresh uuid is minted
+        instead.
+      - Source heading has NO marker (marker-less): a FRESH uuid is minted
+        -- in BOTH modes. There is no source uuid to preserve, so the
+        marker-less case is identical whether or not remint is set. It is
+        NEVER preserved (preservation is impossible: nothing exists to
+        carry over).
+      One-line summary: default = preserve-where-possible (marker present)
+      and mint-where-necessary (marker absent); remint=True = mint
+      everything.
 
     Empty source is fine: the (empty) file is created and the response is
     the empty-listing marker. On failure the just-minted destination is
