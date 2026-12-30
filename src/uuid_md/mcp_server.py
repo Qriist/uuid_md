@@ -1033,20 +1033,22 @@ def md_export(path: str, target: str) -> str:
     return json.dumps(result, indent=2)
 
 
-# ---------- schema hardening (user rulings 2026-12-30) ----------
-# Ruled verbs get additionalProperties: false on their auto-generated
-# schema, so an off-contract parameter is refused at the schema level
-# instead of being dropped at argument binding. md_ping first (it takes
-# no parameters; the empty-object schema left extra keys unconstrained),
-# then md_append (user order 2026-12-30). The edit rides the registered
-# Tool's `parameters` field: MCPServer.list_tools reads it verbatim
-# (mcp 2.x exposes no schema-override knob on the decorator).
-for _hardened_name in ("md_ping", "md_append"):
-    _tool = server._tool_manager._tools.get(_hardened_name)
-    if _tool is None:
-        raise RuntimeError(
-            f"schema hardening: {_hardened_name} is not registered -- the "
-            "tool surface changed; update or remove this block")
+# ---------- schema hardening (user ruling 2026-12-30) ----------
+# Ruling: EVERY verb's auto-generated schema carries additionalProperties:
+# false, so an off-contract parameter is refused at the schema level (the
+# Goose harness reshapes/strips it before emit) rather than being dropped
+# at argument binding. Started as md_ping + md_append, broadened by the
+# user to all verbs. The edit rides each registered Tool's `parameters`
+# field: MCPServer.list_tools reads it verbatim (mcp 2.x exposes no
+# schema-override knob on the decorator). This block runs at import time,
+# after every @server.tool() has registered, so one pass covers all
+# current and future verbs.
+_tools = server._tool_manager._tools
+if not _tools:
+    raise RuntimeError(
+        "schema hardening: no tools registered -- the tool surface "
+        "changed; update or remove this block")
+for _name, _tool in _tools.items():
     _tool.parameters = dict(_tool.parameters, additionalProperties=False)
 
 
