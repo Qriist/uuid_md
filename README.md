@@ -37,6 +37,10 @@ uuid_md:
 tools receive document paths as tool arguments — installing the package neither
 chooses nor relocates your markdown documents.
 
+Line endings: CRLF inputs are accepted and normalized to LF at the read
+boundary (emission is always LF, so a mutated file round-trips as LF). Plain
+LF files are unaffected.
+
 A console script `uuid-md-mcp` is also defined (usable if the environment's
 Scripts directory is on PATH); the `python -m` form avoids that dependency.
 
@@ -60,7 +64,7 @@ python tests\_mkdoc_ed_test.py    # edit/delete
 python tests\_ed_real_test.py     # edit/delete on the real rebuilt doc
 python tests\_uuid_stability_test.py  # uuid stability invariant
 python tests\_atomic_write_test.py    # atomic writes (failed-write simulation)
-python tests\_validation_test.py      # fail-closed validation (dupes/CRLF/unsupported/ranges)
+python tests\_validation_test.py      # fail-closed validation (dupes/CRLF-acceptance/unsupported/ranges)
 python tests\_tree_test.py             # append_tree (transient x-ref tree verb)
 python poc\rebuild_poc.py <source-markdown-path>   # one-shot rebuild PoC
 python mcp_server\_tool_test.py <tool_name> ["json-args"]   # MCP client harness
