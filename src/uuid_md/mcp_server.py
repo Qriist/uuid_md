@@ -78,12 +78,15 @@ server = MCPServer("uuid_md", version=SERVER_VERSION)
 
 def _load_text(path: str) -> str:
     """Read the file at `path`, or raise. Relative paths resolve against the
-    server process's cwd -- callers should pass absolute paths."""
+    server process's cwd -- callers should pass absolute paths. CRLF inputs
+    are normalized to LF (2026-12-31: accepted, not refused -- position
+    resolution assumes LF coordinates; emission stays LF)."""
     if not isinstance(path, str) or not path:
         raise ValueError("path must be a non-empty string")
     if not os.path.exists(path):
         raise FileNotFoundError(f"no such file: {path}")
-    return io.open(path, encoding="utf-8", newline="").read()
+    text = io.open(path, encoding="utf-8", newline="").read()
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _content_of(text: str, span) -> str:
@@ -1181,6 +1184,47 @@ if not _tools:
         "changed; update or remove this block")
 for _name, _tool in _tools.items():
     _tool.parameters = dict(_tool.parameters, additionalProperties=False)
+
+# md_append_tree node schema (HANDOFF 13 caveat, closed 2026-12-31): the
+# `nodes` array's items were an empty schema -- the shape that bit the Goose
+# harness (object-valued fields inside array items dropped unless declared).
+# Declared here so the verb is self-describing to ANY harness: each node's
+# fields are stated, and an off-contract field inside a node is refused at
+# the schema level like every other verb. Runtime validation in append_tree
+# remains the semantic authority (x-ref ordering, cycles, scope); this is
+# the structural declaration beside it.
+_tree_tool = _tools.get("md_append_tree")
+if _tree_tool is not None:
+    _node_schema = {
+        "type": "object",
+        "properties": {
+            "ref": {"type": "string",
+                    "description": "x-prefixed transient label (e.g. "
+                                   "'xSection'); required, request-local"},
+            "element": {"type": "string",
+                        "enum": ["heading", "bullet", "paragraph"]},
+            "content": {"type": "string",
+                        "description": "single-line clean text"},
+            "level": {"type": "integer",
+                      "description": "heading level 1-6 (headings only)"},
+            "parent": {"type": "string",
+                       "description": "root, an existing uuid, or an x-ref "
+                                      "of an earlier node in this call"},
+            "sibling": {"type": "string",
+                        "description": "x-ref of an EARLIER node in this "
+                                       "call, or an existing uuid"},
+            "uuid": {"type": "string",
+                     "description": "preserve an existing uuid (FR2 "
+                                    "clone policy); validated, never "
+                                    "duplicated in-call"},
+        },
+        "required": ["ref", "element", "content"],
+        "additionalProperties": False,
+    }
+    _nodes_prop = dict(_tree_tool.parameters.get("properties", {}))
+    _nodes_prop["nodes"] = {"type": "array", "items": _node_schema}
+    _tree_tool.parameters = dict(_tree_tool.parameters,
+                                 properties=_nodes_prop)
 
 
 def main() -> None:

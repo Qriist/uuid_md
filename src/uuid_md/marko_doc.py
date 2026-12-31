@@ -235,15 +235,23 @@ def _find_unsupported_blocks(doc):
 
 
 def _read_lf(path: str, what: str = "file") -> str:
-    """Read a file, refusing anything that is not LF-only (HANDOFF 6.1)."""
+    """Read a file and normalize line terminators to LF (HANDOFF 6.1,
+    superseded 2026-12-31: CRLF inputs are ACCEPTED, not refused). Position
+    resolution assumes LF coordinates; normalization mirrors marko's
+    _preprocess_text (\\r\\n and lone \\r -> \\n) so spans map directly.
+    Emission stays LF -- a mutated CRLF file round-trips as LF (the shaped
+    fixed point is LF); the normalization is an input accommodation, not a
+    silent content change (no other byte is touched)."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"no such file: {path}")
     text = io.open(path, encoding="utf-8", newline="").read()
-    if "\r" in text:
-        raise ValueError(
-            f"{what} is not LF-only (CR found) -- position resolution "
-            f"assumes LF (HANDOFF 6.1); convert the file to LF before use")
-    return text
+    return _normalize_lf(text)
+
+
+def _normalize_lf(text: str) -> str:
+    """Normalize line terminators to LF: \\r\\n -> \\n, then lone \\r -> \\n
+    (marko's _preprocess_text order). Idempotent on LF-only text."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _check_parent_dir(path: str) -> None:
@@ -785,11 +793,10 @@ class MarkoDoc:
         if not os.path.exists(self.path):
             return ""
         text = io.open(self.path, encoding="utf-8", newline="").read()
-        if "\r" in text:
-            raise ValueError(
-                "file is not LF-only (CR found) -- source-position resolution "
-                "assumes LF (HANDOFF 6.1); convert the file to LF before use")
-        return text
+        # CRLF accepted 2026-12-31 (supersedes the LF-only refusal): normalize
+        # to LF so position resolution's coordinates map directly. Emission
+        # stays LF -- a mutated CRLF file round-trips as LF.
+        return _normalize_lf(text)
 
     def _save(self, text: str) -> None:
         """Atomic write through the shared helper (HANDOFF 13): a failed or
@@ -1844,9 +1851,33 @@ class MarkoDoc:
         else:
             # new list; place the whole List node among root's children
             if position == "first":
+                # HANDOFF 17 known edge (fixed 2026-12-31): when the
+                # document's FIRST content block is already a List, there is
+                # no non-adjacent slot for a new List at the front -- two
+                # adjacent same-marker lists re-merge into one on re-parse
+                # (a blank line only makes it loose; verified: only a
+                # different-kind block between them separates). The "first"
+                # intent is still honored: the item joins the existing
+                # leading list AT ITS HEAD (it becomes the document's first
+                # list item), which is what a front-insert means when a
+                # leading list already exists.
+                first_content = next(
+                    (c for c in kids
+                     if _is_block(c) and c.get_type() != "BlankLine"),
+                    None)
+                if (first_content is not None
+                        and first_content.get_type() == "List"):
+                    first_content.children.insert(0, item)
+                    return
                 kids.insert(0, lst)
             else:
                 kids.append(lst)
+        # post-placement merge-adjacency guard (fail closed, the same rule
+        # the sibling path uses): a freshly placed standalone List adjacent
+        # to another List would re-merge on re-parse.
+        idx = next((i for i, c in enumerate(kids) if c is lst), None)
+        if idx is not None:
+            self._check_merge_adjacency(root, idx)
 
     def _place_bullet_under_item(self, parent_item, item, lst, position):
         """Add a sub-bullet under a parent bullet (ListItem)."""

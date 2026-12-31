@@ -52,15 +52,24 @@ print("  (read-side listing still works on a dup-marker doc:)")
 secs = [c for c in marko.parse(io.open(TMP, encoding='utf-8', newline='').read()).children]
 print(f"    parsed blocks: {len([c for c in secs if c.get_type() != 'BlankLine'])}")
 
-# --- 2. CRLF / lone CR ---
+# --- 2. CRLF / lone CR: ACCEPTED 2026-12-31 (supersedes the LF-only
+#        refusal) -- normalized at the read boundary, emission stays LF ---
 print("CRLF:")
 crlf = "## ^[00000000-0000-0000-0000-000000000001] H\r\n\r\n- ^[00000000-0000-0000-0000-000000000002] B\r\n"
 d = fresh(crlf)
-expect_raise(lambda: d.append("root", "bullet", "x."), "LF-only", "append on CRLF doc")
-expect_raise(lambda: d.find_by_uuid("00000000-0000-0000-0000-000000000002"), "LF-only", "find on CRLF doc")
+u = d.append("root", "bullet", "x.")
+assert u is not None, "append on CRLF doc failed"
+assert d.find_by_uuid("00000000-0000-0000-0000-000000000002") is not None, \
+    "find on CRLF doc failed"
+print("  append + find on CRLF doc: OK (normalized)")
+_after = io.open(TMP, encoding="utf-8", newline="").read()
+assert "\r" not in _after, "CRLF doc did not round-trip as LF"
+print("  CRLF doc round-trips as LF after mutation: OK")
 cr = "## ^[00000000-0000-0000-0000-000000000001] H\r- ^[00000000-0000-0000-0000-000000000002] B\n"
 d = fresh(cr)
-expect_raise(lambda: d.append("root", "bullet", "x."), "LF-only", "append on lone-CR doc")
+u = d.append("root", "bullet", "y.")
+assert u is not None, "append on lone-CR doc failed"
+print("  append on lone-CR doc: OK (normalized)")
 
 # --- 3. unsupported blocks: mutation refuses, reads work ---
 print("unsupported blocks:")

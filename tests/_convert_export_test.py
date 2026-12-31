@@ -127,10 +127,17 @@ expect_raise(lambda: convert_markdown(SRC, os.path.join(HERE, "_ce_x.md")),
 io.open(SRC, "w", encoding="utf-8", newline="").write("# H\n\n> quote\n")
 expect_raise(lambda: convert_markdown(SRC, os.path.join(HERE, "_ce_x.md")),
              "Quote", "unsupported quote (named)")
-# non-LF source
+# CRLF source: ACCEPTED 2026-12-31 (supersedes the LF-only refusal) --
+# normalized at the read boundary; the converted target is LF
 io.open(SRC, "w", encoding="utf-8", newline="").write("# H\r\n\r\n- b\r\n")
-expect_raise(lambda: convert_markdown(SRC, os.path.join(HERE, "_ce_x.md")),
-             "LF-only", "CRLF source")
+if os.path.exists(os.path.join(HERE, "_ce_x.md")):
+    os.remove(os.path.join(HERE, "_ce_x.md"))
+_summary = convert_markdown(SRC, os.path.join(HERE, "_ce_x.md"))
+_crlf_out = io.open(os.path.join(HERE, "_ce_x.md"), encoding="utf-8", newline="").read()
+assert "\r" not in _crlf_out, "CRLF convert target is not LF"
+assert "^[" in _crlf_out, "CRLF convert target lacks markers"
+print("  CRLF source converts (normalized, LF target)  OK")
+os.remove(os.path.join(HERE, "_ce_x.md"))
 # no supported elements
 io.open(SRC, "w", encoding="utf-8", newline="").write("\n\n   \n")
 expect_raise(lambda: convert_markdown(SRC, os.path.join(HERE, "_ce_x.md")),
@@ -160,8 +167,16 @@ print(f"  9 markers stripped, layout preserved, content intact  OK")
 # --- 4. export refusals ---
 print("export refusals:")
 expect_raise(lambda: export_clean(CONV, EXP), "overwrite", "existing target")
+# CRLF source: ACCEPTED 2026-12-31 (supersedes the LF-only refusal) --
+# normalized at the read boundary; the exported target is LF
 io.open(SRC, "w", encoding="utf-8", newline="").write("# H\r\n")
-expect_raise(lambda: export_clean(SRC, os.path.join(HERE, "_ce_x.md")), "LF-only", "CRLF source")
+if os.path.exists(os.path.join(HERE, "_ce_x.md")):
+    os.remove(os.path.join(HERE, "_ce_x.md"))
+export_clean(SRC, os.path.join(HERE, "_ce_x.md"))
+_crlf_exp = io.open(os.path.join(HERE, "_ce_x.md"), encoding="utf-8", newline="").read()
+assert "\r" not in _crlf_exp, "CRLF export target is not LF"
+print("  CRLF source exports (normalized, LF target)  OK")
+os.remove(os.path.join(HERE, "_ce_x.md"))
 io.open(SRC, "w", encoding="utf-8", newline="").write(
     read(CONV) + "- ^[" + MARK.findall(read(CONV))[0] + "] duplicate.\n")
 expect_raise(lambda: export_clean(SRC, os.path.join(HERE, "_ce_x.md")),

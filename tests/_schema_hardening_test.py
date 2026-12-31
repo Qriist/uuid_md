@@ -49,6 +49,38 @@ for z in ("md_ping", "uuid"):
           and tt.parameters.get("properties") == {},
           str(tt.parameters if tt else None))
 
+# md_append_tree's nodes array declares its item schema (HANDOFF 13 caveat,
+# closed 2026-12-31): the shape that bit the Goose harness (object-valued
+# fields inside array items dropped unless declared). Each node's fields are
+# stated; an off-contract field inside a node is refused at the schema level.
+tt = registered.get("md_append_tree")
+items = (tt.parameters.get("properties", {}).get("nodes", {})
+         .get("items", {})) if tt else {}
+check("md_append_tree: nodes.items is a declared object schema",
+      items.get("type") == "object", str(items))
+check("md_append_tree: node schema requires ref/element/content",
+      items.get("required") == ["ref", "element", "content"],
+      str(items.get("required")))
+check("md_append_tree: node schema refuses off-contract fields",
+      items.get("additionalProperties") is False,
+      str(items.get("additionalProperties")))
+check("md_append_tree: node schema declares all seven fields",
+      sorted(items.get("properties", {})) ==
+      ["content", "element", "level", "parent", "ref", "sibling", "uuid"],
+      str(sorted(items.get("properties", {}))))
+check("md_append_tree: element is an enum of the three types",
+      items.get("properties", {}).get("element", {}).get("enum") ==
+      ["heading", "bullet", "paragraph"],
+      str(items.get("properties", {}).get("element")))
+# and it reaches the wire
+wire_tree = next(t for t in tools if t.name == "md_append_tree")
+wire_items = (wire_tree.input_schema.get("properties", {}).get("nodes", {})
+              .get("items", {}))
+check("md_append_tree: wire schema carries the declared node schema",
+      wire_items.get("type") == "object"
+      and wire_items.get("required") == ["ref", "element", "content"],
+      str(wire_items))
+
 print()
 if failures:
     print(f"{len(failures)} FAILURE(S): {failures}")
