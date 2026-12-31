@@ -74,8 +74,12 @@ dest_uuids = set(UUID_RE.findall(dt2))
 check("remint mode: no source uuid carried", not (dest_uuids & src_uuids), str(dest_uuids))
 check("remint mode: all headings have fresh uuids", len(dest_uuids) == 4, str(dest_uuids))
 check("remint mode: structure identical",
-      [re.sub(r"^\s*\[\d\] [0-9a-f-]{36} ", "", l) for l in out2.split("\n")] ==
-      [re.sub(r"^\s*\[\d\] [0-9a-f-]{36} ", "", l) for l in out.split("\n")],
+      [re.sub(r"\(extent: [^)]*\)", "(extent: X)",
+              re.sub(r"^\s*\[\d\] [0-9a-f-]{36} ", "", l))
+       for l in out2.split("\n")] ==
+      [re.sub(r"\(extent: [^)]*\)", "(extent: X)",
+              re.sub(r"^\s*\[\d\] [0-9a-f-]{36} ", "", l))
+       for l in out.split("\n")],
       f"{out2!r} vs {out!r}")
 
 # --- 4. marker-less headings minted in BOTH modes ---

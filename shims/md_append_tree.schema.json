@@ -1,0 +1,58 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "batch_index": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "batch_key": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "batch_total": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "create": {
+      "default": false,
+      "type": "boolean"
+    },
+    "nodes": {
+      "items": {},
+      "type": "array"
+    },
+    "parent": {
+      "default": "root",
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "nodes"
+  ],
+  "type": "object"
+}

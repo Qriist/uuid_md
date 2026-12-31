@@ -1,0 +1,16 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "path": {
+      "type": "string"
+    },
+    "uuid": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "uuid"
+  ],
+  "type": "object"
+}

@@ -167,11 +167,19 @@ def _error_result(e) -> CallToolResult:
 
 @server.tool()
 def md_ping() -> str:
-    """Ping the uuid_md MCP server. Returns a pong with the server version.
+    """Ping the uuid_md MCP server. Returns a pong with the server version
+    and the registered tool surface (count + names).
 
-    Connectivity check for the client (e.g. Goose); no markdown operations.
+    Connectivity check for the client; no markdown operations. The tool list
+    lets a stale client detect surface divergence immediately (the
+    2026-12-30 skeleton-invisibility incident: a tool registered server-side
+    but absent from the client's rendered schema was undetectable without
+    manual inspection). Read from the live tool manager at call time, so the
+    answer reflects THIS process's registered surface.
     """
-    return f"pong (uuid_md {SERVER_VERSION}, mcp 2.x)"
+    names = sorted(server._tool_manager._tools)
+    return (f"pong (uuid_md {SERVER_VERSION}, mcp 2.x, "
+            f"{len(names)} tools: {', '.join(names)})")
 
 
 @server.tool()
@@ -326,12 +334,78 @@ def md_get(path: str, uuid: str) -> str:
 
     lines = [f"type: {kind}", f"uuid: {uuid}",
              f"content_length: {len(content)}", f"content: {content}"]
+
+    # Derived section ancestry: the heading chain the element sits under,
+    # resolved over the document's linear structure (the same derived-range
+    # model as section placement, HANDOFF 16) -- NOT the AST parent chain.
+    # A top-level bullet's AST ancestors are just [Document, List], so an
+    # AST-only reading prints "(none -- top level)" for the normal, correct
+    # case and fires as a false alarm (GitHub issue uuid_md#1). The heading
+    # chain makes a correct placement read as correct.
+    def span_uuid(node):
+        s, e = node.source_span
+        return _uuid_of(text[s:e])
+
+    def heading_label(h):
+        return f"heading L{h.level}: {_content_of(text, h.source_span)[:60]}"
+
+    section_chain = []
+    # Bullet ancestry: find the OUTERMOST wrapping List (the first List in
+    # the ancestor chain, walking root-down) -- that List is the top-level
+    # block, so the headings before it are the element's section ancestry.
+    # (A nested bullet's chain is [Document, List, ListItem, List]; the LAST
+    # List is the innermost nest, not the top-level block.)
+    node = owner
+    container = owner
+    chain = list(ancestors or [])
+    top_block = None
+    for a in chain:
+        if a.get_type() == "List":
+            top_block = a  # first List wins: the outermost / top-level one
+            break
+    if top_block is not None:
+        kids = doc.children
+        try:
+            container = kids[kids.index(top_block)]
+        except ValueError:
+            container = top_block
+    if container.get_type() in ("Heading", "SetextHeading"):
+        # the element IS a heading: its section ancestry is the headings
+        # BEFORE it at strictly lower levels (an H2 under an H1 reports the
+        # H1; a top-level H1 reports none). Same false-alarm logic as bullets.
+        kids = doc.children
+        try:
+            cidx = kids.index(container)
+        except ValueError:
+            cidx = None
+        if cidx is not None:
+            level_head = {}
+            for k in kids[:cidx]:
+                if (k.get_type() in ("Heading", "SetextHeading")
+                        and k.level < container.level):
+                    level_head[k.level] = k
+            section_chain = [level_head[lv] for lv in sorted(level_head)]
+        container = None  # a heading has no bullet ancestry of its own
+    if container is not None:
+        kids = doc.children
+        try:
+            cidx = kids.index(container)
+        except ValueError:
+            cidx = None
+        if cidx is not None:
+            # headings before the element, at each level (deepest last)
+            level_head = {}
+            for k in kids[:cidx]:
+                if k.get_type() in ("Heading", "SetextHeading"):
+                    level_head[k.level] = k
+            section_chain = [level_head[lv] for lv in sorted(level_head)]
+
     anc_lines = []
-    for a in ancestors:
+    for a in chain:
         at = a.get_type()
         if at in ("Heading", "SetextHeading"):
             s, e = a.source_span
-            label = f"heading L{a.level}: {_content_of(text, a.source_span)[:60]}"
+            label = heading_label(a)
         elif at == "ListItem":
             para = next((c for c in a.children
                          if isinstance(c, BlockElement) and c.get_type() == "Paragraph"), None)
@@ -341,11 +415,19 @@ def md_get(path: str, uuid: str) -> str:
             continue
         auuid = _uuid_of(text[s:e])
         anc_lines.append(f"  [{auuid or '(no marker)'}] {label}")
+
+    if section_chain:
+        lines.append("section:")
+        for h in section_chain:
+            lines.append(f"  [{span_uuid(h) or '(no marker)'}] {heading_label(h)}")
+    elif not anc_lines:
+        # genuinely no section ancestry AND no bullet ancestry: top-level,
+        # outside any heading (or the document has no headings at all).
+        lines.append("section: (none -- top level, outside any heading)")
+
     if anc_lines:
         lines.append("ancestors:")
         lines.extend(anc_lines)
-    else:
-        lines.append("ancestors: (none -- top level)")
     return "\n".join(lines)
 
 

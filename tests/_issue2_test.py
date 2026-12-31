@@ -53,13 +53,20 @@ check("heading content_length is clean-content length",
       m.group(1) if m else "no field")
 
 # --- 3. field placement: before the content line (survives head-truncation
-#        displays alongside the ancestors tail) ---
+#        displays alongside the ancestry tail) ---
 u2 = d.append("root", "bullet", "placement probe")
 out2 = srv.md_get(p, u2)
 il = out2.index("content_length:")
 ic = out2.index("content:")
-ia = out2.index("ancestors:")
-check("content_length precedes content, which precedes ancestors", il < ic < ia)
+# the ancestry tail is now the derived `section:` line (GitHub issue
+# uuid_md#1: a top-level bullet under a heading reports its heading chain,
+# not "(none -- top level)"); fall back to `ancestors:` for the bullet-chain
+# case so the ordering intent holds either way.
+ia = out2.index("section:") if "section:" in out2 else out2.index("ancestors:")
+check("content_length precedes content, which precedes the ancestry tail",
+      il < ic < ia)
+check("top-level bullet under a heading reports its section chain",
+      "section:" in out2 and "(none -- top level)" not in out2, out2)
 
 # --- 4. simulated display truncation is DETECTABLE via the field ---
 u3 = d.append("root", "bullet", "tail token " * 60)  # ~660 chars: genuinely cut

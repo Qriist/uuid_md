@@ -603,23 +603,66 @@ def clone_element(source_path: str, uuid: str, dest_path: str,
 def list_sections(path: str) -> str:
     """The md_list_sections rendering, as a shared function: one line per
     heading, indented by level -- "[level] uuid text" (clean content,
-    markers stripped). Shared by the md_list_sections tool and
-    clone_skeleton's response, so the skeleton clone's output is literally
-    the listing format rendered against the new file (user ruling
-    2026-12-29)."""
+    markers stripped) -- plus an extent annotation per heading: the uuid of
+    the next same-or-higher-level heading that terminates its derived range
+    (the section-placement range, HANDOFF 16), and that range's bullet count.
+
+    Shared by the md_list_sections tool and clone_skeleton's response, so the
+    skeleton clone's output is literally the listing format rendered against
+    the new file (user ruling 2026-12-29)."""
     text = _read_lf(path)
     doc = marko.parse(text)
+    kids = _bchildren(doc)
+
+    def heading_uuid(ch):
+        s, e = ch.source_span
+        m = MARK_PLAIN_RE.search(text[s:e])
+        return m.group(0)[2:-1] if m else None
+
+    def count_bullets(blocks):
+        """Bullets in a block run, nested lists included (the same count
+        md_list_bullets' section filter would show)."""
+        n = 0
+
+        def walk_list(lst):
+            nonlocal n
+            for it in lst.children:
+                if not _is_block(it) or it.get_type() != "ListItem":
+                    continue
+                n += 1
+                for sub in it.children:
+                    if _is_block(sub) and sub.get_type() == "List":
+                        walk_list(sub)
+
+        for b in blocks:
+            if _is_block(b) and b.get_type() == "List":
+                walk_list(b)
+        return n
+
     lines = []
-    for ch in _bchildren(doc):
+    for i, ch in enumerate(kids):
         if ch.get_type() not in ("Heading", "SetextHeading"):
             continue
+        # The derived range: this heading plus the blocks up to the next
+        # same-or-higher-level heading (the placement code's rule, HANDOFF 16).
+        end = len(kids)
+        for j in range(i + 1, len(kids)):
+            c = kids[j]
+            if (c.get_type() in ("Heading", "SetextHeading")
+                    and c.level <= ch.level):
+                end = j
+                break
         s, e = ch.source_span
         raw = text[s:e]
-        m = MARK_PLAIN_RE.search(raw)
-        uuid = m.group(0)[2:-1] if m else None
+        uuid = heading_uuid(ch)
         content = _norm_inline(MARK_RE.sub("", re.sub(r"^#+\s*", "", raw), count=1))
         indent = "  " * max(0, ch.level - 1)
-        lines.append(f"{indent}[{ch.level}] {uuid or '(no marker)'} {content}")
+        next_uuid = heading_uuid(kids[end]) if end < len(kids) else None
+        nb = count_bullets([c for c in kids[i + 1:end]
+                            if c.get_type() != "BlankLine"])
+        lines.append(
+            f"{indent}[{ch.level}] {uuid or '(no marker)'} {content}"
+            f" (extent: {next_uuid or '(end of document)'}, {nb} bullets)")
     if not lines:
         return "(no headings found)"
     return "\n".join(lines)

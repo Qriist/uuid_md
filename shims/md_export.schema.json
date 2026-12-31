@@ -1,0 +1,16 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "path": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "target"
+  ],
+  "type": "object"
+}
