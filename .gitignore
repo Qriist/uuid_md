@@ -7,10 +7,8 @@ build/
 
 # mcp-bridge workspace (alias-based architecture, bridge >= 0.3.0):
 # the bridge's state lives centrally (~/.mcp-bridge/), NOT in this repo.
-# This repo holds its own source and its shims (scratch/mcp-bridge/uuid_md/
-# -- tracked, generated tooling worth keeping). Inside scratch/, only the
-# ephemeral/runtime material is ignored:
-#   - payloads/   the emit-payload evidence channel (bridge-written, per-run)
-#   - _*.py       throwaway test/driver/reconcile scripts (underscore prefix)
-scratch/mcp-bridge/payloads/
-scratch/_*.py
+# The whole scratch/ folder is ignored: the shims there are regenerable
+# tooling (mcp-bridge --alias uuid_md uuid_md generate --out ...), not
+# source -- a fresh checkout regenerates them. Everything inside scratch/
+# (shims, payloads, throwaway scripts) is runtime material.
+scratch/
