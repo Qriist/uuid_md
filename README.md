@@ -3,8 +3,6 @@
 Addressable markdown files — bullet-level addressing + editing of linear markdown
 via embedded `^[uuid]` markers and four scoped verbs (insert / append / edit / delete).
 
-Full design record: [HANDOFF.md](HANDOFF.md).
-
 ## Install (MCP server)
 
 Requires Python 3.11+.
@@ -53,7 +51,7 @@ src/uuid_md/        the core tool (MarkoDoc) + local uuid7 source — importable
 tests/              smoke tests (insert/append, edit/delete, real-file edit/delete)
 poc/                rebuild proof-of-concept + its 97-element marked output
 references/         navigation reference scripts (heading sections, bullet walk, tree render)
-probes/             investigation scaffolding behind the marko findings (HANDOFF §3)
+probes/             investigation scaffolding behind the marko findings
 ```
 
 ## Run
