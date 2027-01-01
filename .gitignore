@@ -12,3 +12,7 @@ build/
 # source -- a fresh checkout regenerates them. Everything inside scratch/
 # (shims, payloads, throwaway scripts) is runtime material.
 scratch/
+
+# Agent-facing orientation document; kept local, not committed
+# (same pattern as the mcp-bridge repo's AGENTS.md).
+AGENTS.md
