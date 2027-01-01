@@ -5,13 +5,12 @@ build/
 *.egg-info/
 .venv*/
 
-# mcp-bridge workspace runtime artifacts -- regenerable, not source.
-# Reproduce with: servers.json entry -> `mcp-bridge uuid_md list` ->
-# `mcp-bridge-import uuid_md` -> `mcp-bridge uuid_md generate --out shims`.
-# (servers.json is the local registry for this workspace; shims/ is NOT
-# ignored: generated tooling worth keeping.)
-servers.json
-wirelogs/
-allowlists/
-schema_registry/
-scratch/
+# mcp-bridge workspace (alias-based architecture, bridge >= 0.3.0):
+# the bridge's state lives centrally (~/.mcp-bridge/), NOT in this repo.
+# This repo holds its own source and its shims (scratch/mcp-bridge/uuid_md/
+# -- tracked, generated tooling worth keeping). Inside scratch/, only the
+# ephemeral/runtime material is ignored:
+#   - payloads/   the emit-payload evidence channel (bridge-written, per-run)
+#   - _*.py       throwaway test/driver/reconcile scripts (underscore prefix)
+scratch/mcp-bridge/payloads/
+scratch/_*.py
